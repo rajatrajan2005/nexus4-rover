@@ -919,5 +919,108 @@ class DebugAllowlistTimeoutTests(MenuTestCase):
         self.assertIn("momentary", joined)
 
 
+class PasswordUxTests(MenuTestCase):
+    """Task 4: password keyboard case/symbols, busy guards, wrapped errors."""
+
+    def _password_menu(self):
+        menu, _nav, _fb = self.make_menu()
+        menu.screen = "password"
+        menu.pending_ssid = "Campus"
+        menu.password = ""
+        menu.upper = False
+        menu._layout()
+        return menu
+
+    def test_password_shift_is_momentary(self):
+        menu = self._password_menu()
+        menu.activate("key:SHIFT")
+        menu.activate("key:a")
+        menu.activate("key:b")
+        self.assertEqual(menu.password, "Ab")
+        self.assertFalse(menu.upper)
+
+    def test_password_sym_and_space_keys(self):
+        menu = self._password_menu()
+        menu.activate("key:SYM")
+        self.assertTrue(menu.pwd_sym)
+        menu.activate("key:!")
+        menu.activate("key:SYM")
+        self.assertFalse(menu.pwd_sym)
+        menu.activate("key:SPACE")
+        menu.activate("key:a")
+        self.assertEqual(menu.password, "! a")
+
+    def test_password_layout_has_sym_and_space_buttons(self):
+        menu = self._password_menu()
+        actions = [b[4] for b in menu.buttons]
+        self.assertIn("key:SYM", actions)
+        self.assertIn("key:SPACE", actions)
+
+    def test_connect_sets_net_busy_until_done(self):
+        gate = threading.Event()
+        started = threading.Event()
+
+        def fake_connect(ssid, pw=None):
+            started.set()
+            gate.wait(3)
+            return (True, f"Connected to {ssid}")
+
+        self.patch_wifi(connect=fake_connect)
+        menu = self._password_menu()
+        menu.password = "pw"
+        menu.activate("key:OK")
+        self.assertTrue(started.wait(2))
+        self.assertTrue(menu._net_busy)
+        gate.set()
+        self.assertTrue(wait_until(lambda: not menu._net_busy))
+
+    def test_back_during_connect_suppresses_late_screen_switch(self):
+        gate = threading.Event()
+        started = threading.Event()
+
+        def fake_connect(ssid, pw=None):
+            started.set()
+            gate.wait(3)
+            return (True, f"Connected to {ssid}")
+
+        self.patch_wifi(connect=fake_connect)
+        menu = self._password_menu()
+        menu.password = "pw"
+        menu.activate("key:OK")
+        self.assertTrue(started.wait(2))
+        menu.activate("back")
+        self.assertEqual(menu.screen, "main")
+        gate.set()
+        self.assertTrue(wait_until(lambda: not menu._net_busy))
+        self.assertEqual(menu.screen, "main")
+
+    def test_saved_fail_preserves_failure_reason_on_password_screen(self):
+        self.patch_wifi(connect=lambda ssid, pw=None: (False, "Connect failed: Not authorized - re-run install_sudoers"))
+        menu, _nav, _fb = self.make_menu()
+        menu.screen = "network"
+        menu.net_rows = [row("SavedNet", saved="True")]
+        menu.net_offset = 0
+        menu._layout()
+        menu.activate("net:0")
+        self.assertTrue(wait_until(lambda: menu.screen == "password"))
+        self.assertTrue(wait_until(lambda: not menu._net_busy))
+        self.assertIn("install_sudoers", menu.net_status)
+
+    def test_normalise_strips_newlines(self):
+        self.assertEqual(t.Framebuffer._normalise("a\nb\rc"), "a bc")
+
+    def test_long_error_wraps_to_two_lines_showing_tail(self):
+        menu, _nav, fb = self.make_menu()
+        menu.screen = "network"
+        menu.net_status = ("Error: Connect failed: Failed to add or activate new "
+                           "connection: Not authorized (re-run install_sudoers.sh)")
+        menu._layout()
+        fb.clear_log()
+        menu.draw()
+        y1, y2 = menu.status_box[1], menu.status_box[3]
+        panel = [r[2] for r in fb.raws if y1 - 2 <= r[1] <= y2 + 2]
+        self.assertIn("install_sudoers", " ".join(panel))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -433,7 +433,7 @@ class Framebuffer:
         return (text.replace("—", "-").replace("–", "-")
                     .replace("…", "...").replace("’", "'")
                     .replace("‘", "'").replace("“", '"').replace("”", '"')
-                    .replace("\t", "    ").replace("\r", ""))
+                    .replace("\t", "    ").replace("\r", "").replace("\n", " "))
 
     def _draw_glyphs(self, cx: int, y: int, text: str, scale: int,
                      color: tuple[int, int, int]) -> None:
@@ -702,6 +702,7 @@ class TouchMenu:
         self._notice = ""                  # transient footer notice (e.g. DEBUG blocked)
         self._debug_lock = threading.Lock()
         self.dbg_sym = False
+        self.pwd_sym = False     # password-screen SYM layer state
         self.pressed: str | None = None
         self._cursor_t = 0.0
         self._draw_lock = threading.RLock()
@@ -892,19 +893,31 @@ class TouchMenu:
         self.buttons.append((w - pad - back_w, pad, w - pad, pad + header_h, "back", "BACK"))
 
         # Tablet keyboard: numbers row + 3 letter/symbol rows + weighted
-        # action row. SHIFT only changes case (same geometry -> no jump).
+        # action row. SHIFT is momentary (one capital, like DEBUG); SYM
+        # swaps the letter rows for punctuation.
         kb_gap = max(6, gap)
-        rows = [
-            list("1234567890"),
-            list("QWERTYUIOP"),
-            list("ASDFGHJKL"),
-            list("ZXCVBNM-_.@#"),
-            [("key:SHIFT", "SHIFT"), ("key:CLEAR", "CLEAR"),
-             ("key:DEL", "DEL"), ("key:OK", "CONNECT")],
-        ]
+        bottom_row = [("key:SHIFT", "SHIFT"), ("key:SYM", "SYM"),
+                      ("key:SPACE", "SPACE"), ("key:CLEAR", "CLEAR"),
+                      ("key:DEL", "DEL"), ("key:OK", "CONNECT")]
+        if getattr(self, "pwd_sym", False):
+            rows = [
+                list("!@#$%^&*()"),
+                list("~/;'\"<>|?\\"),
+                list("[]{}=+-_.:"),
+                list("0123456789"),
+                bottom_row,
+            ]
+        else:
+            rows = [
+                list("1234567890"),
+                list("QWERTYUIOP"),
+                list("ASDFGHJKL"),
+                list("ZXCVBNM-_.@#"),
+                bottom_row,
+            ]
         self._tablet_keys(rows, self.pwd_box[3] + kb_gap,
                           self.footer[1] - kb_gap, kb_gap, pad, w - pad,
-                          bottom_weights=[1.5, 1.0, 1.5, 2.5])
+                          bottom_weights=[1.2, 0.9, 1.6, 1.0, 1.0, 2.2])
 
     def _layout_debug(self) -> None:
         """Local shell console + on-screen keyboard for on-device debugging."""
@@ -1029,9 +1042,19 @@ class TouchMenu:
         else:
             color = CYAN
         avail = x2 - x1 - 32
-        shown = truncate_ellipsis(line, self.small_scale, avail)
-        fb.text_raw(x1 + 16, y1 + (y2 - y1 - 7 * self.small_scale) // 2,
-                    shown, self.small_scale, color, max_width=avail)
+        scale = self.small_scale
+        lines = wrap_text(line, scale, avail)
+        while len(lines) > 2 and scale > 1:
+            scale -= 1
+            lines = wrap_text(line, scale, avail)
+        if len(lines) > 2:
+            lines = lines[:1] + [truncate_ellipsis(" ".join(lines[1:]), scale, avail)]
+        line_h = 7 * scale + 2
+        total_h = len(lines) * line_h - 2
+        yy = y1 + max(0, (y2 - y1 - total_h) // 2)
+        for shown in lines[:2]:
+            fb.text_raw(x1 + 16, yy, shown, scale, color, max_width=avail)
+            yy += line_h
 
     def _draw_net_card(self, bx1: int, by1: int, bx2: int, by2: int,
                        n: dict[str, Any], radius: int,
@@ -1539,6 +1562,10 @@ class TouchMenu:
                 # Rounded on-screen keys (Wi-Fi password keyboard)
                 if action == "key:SHIFT":
                     glyph = "SHIFT"
+                elif action == "key:SYM":
+                    glyph = "SYM"
+                elif action == "key:SPACE":
+                    glyph = "SPACE"
                 elif action == "key:CLEAR":
                     glyph = "CLEAR"
                 elif action == "key:DEL":
@@ -1548,7 +1575,8 @@ class TouchMenu:
                 else:
                     glyph = label if (self.upper or not label.isalpha()) else label.lower()
                 pressed = self.pressed == action
-                shift_on = action == "key:SHIFT" and self.upper
+                shift_on = ((action == "key:SHIFT" and self.upper)
+                            or (action == "key:SYM" and getattr(self, "pwd_sym", False)))
                 if pressed:
                     inner = BLUE_DIM if shift_on else (24, 36, 56)
                 else:
@@ -1922,6 +1950,12 @@ class TouchMenu:
                 self.net_scanning = False
         threading.Thread(target=work, name="net-action", daemon=True).start()
 
+    def _mark_connected_row(self, ssid: str) -> None:
+        """Patch cached scan rows after a successful connect (no rescan)."""
+        for r in self.net_rows:
+            r["saved"] = "True"
+            r["in_use"] = "True" if r.get("ssid") == ssid else "False"
+
     def _start_scan(self) -> None:
         """Kick off a background Wi-Fi scan (RESCAN / opening the list)."""
         self.net_scanning = True
@@ -2098,7 +2132,9 @@ class TouchMenu:
                         self.net_status = "Error: " + msg
                 finally:
                     self.net_scanning = False
+                    self._net_busy = False
 
+            self._net_busy = True
             self._bg(do_off)
         elif action == "debug":
             try:
@@ -2150,6 +2186,9 @@ class TouchMenu:
         elif action == "back":
             self.screen = "main"
             self.upper = False
+            self.pwd_sym = False
+            self.password = ""
+            self.pending_ssid = None
             self.net_status = ""
             self._layout()
             self.draw()
@@ -2164,23 +2203,32 @@ class TouchMenu:
                 self.net_status = f"Connecting to {net['ssid']}..."
 
                 def do_conn() -> None:
-                    ok, msg = wifi_manager.connect(net["ssid"])
-                    if not ok and str(net.get("security", "")).upper() != "OPEN":
-                        self.pending_ssid = net["ssid"]
-                        self.password = ""
-                        self.upper = False
-                        self.screen = "password"
-                        self.net_status = f"Saved login failed - password for {net['ssid']}"
-                        # No draw/layout here: the main loop redraws and
-                        # _draw_impl re-layouts when the screen changes.
-                    else:
-                        self.net_status = msg if ok else "Error: " + msg
+                    try:
+                        ok, msg = wifi_manager.connect(net["ssid"])
+                        if not ok and str(net.get("security", "")).upper() != "OPEN":
+                            self.pending_ssid = net["ssid"]
+                            self.password = ""
+                            self.upper = False
+                            self.pwd_sym = False
+                            if self.screen == "network":
+                                self.screen = "password"
+                            self.net_status = f"Saved login failed ({msg}) - password for {net['ssid']}"
+                            # No draw/layout here: the main loop redraws and
+                            # _draw_impl re-layouts when the screen changes.
+                        else:
+                            self.net_status = msg if ok else "Error: " + msg
+                            if ok:
+                                self._mark_connected_row(net["ssid"])
+                    finally:
+                        self._net_busy = False
 
+                self._net_busy = True
                 self._bg(do_conn)
             else:
                 self.pending_ssid = net["ssid"]
                 self.password = ""
                 self.upper = False
+                self.pwd_sym = False
                 self.screen = "password"
                 self.net_status = f"Enter password for {net['ssid']}"
                 self._layout()
@@ -2203,6 +2251,11 @@ class TouchMenu:
             elif k == "SHIFT":
                 self.upper = not self.upper
                 self._layout()
+            elif k == "SYM":
+                self.pwd_sym = not self.pwd_sym
+                self._layout()
+            elif k in ("SPACE", "SPC"):
+                self.password += " "
             elif k in ("OK", "CONNECT"):
                 ssid = self.pending_ssid or ""
                 pwd = self.password
@@ -2212,15 +2265,29 @@ class TouchMenu:
                     self.net_status = f"Connecting to {ssid}..."
 
                     def do_conn() -> None:
-                        ok, msg = wifi_manager.connect(ssid, pwd or None)
-                        self.net_status = msg if ok else "Error: " + msg
-                        if ok:
-                            # Main loop redraws; _draw_impl re-layouts on change.
-                            self.screen = "network"
+                        try:
+                            ok, msg = wifi_manager.connect(ssid, pwd or None)
+                            self.net_status = msg if ok else "Error: " + msg
+                            if ok:
+                                self._mark_connected_row(ssid)
+                                self.password = ""
+                                self.pending_ssid = None
+                                self.pwd_sym = False
+                                # Only switch if the user is still on the
+                                # password screen (BACK during connect wins).
+                                if self.screen == "password":
+                                    self.screen = "network"
+                        finally:
+                            self._net_busy = False
 
+                    self._net_busy = True
                     self._bg(do_conn)
             elif k.isalpha():
                 self.password += k.upper() if self.upper else k.lower()
+                if self.upper:
+                    # SHIFT is momentary here too (one capital, like DEBUG).
+                    self.upper = False
+                    self._layout()
             else:
                 self.password += k
             self.draw()

@@ -344,6 +344,7 @@ def match_pose(
     score_before = score(pose.x, pose.y, pose.theta)
     best_score = -1.0
     best_offset: Optional[Tuple[float, float, float]] = None
+    scored: List[Tuple[Tuple[float, float, float], float]] = []
     for dx, dy, dtheta in offsets:
         cand_x = pose.x + dx
         cand_y = pose.y + dy
@@ -351,6 +352,7 @@ def match_pose(
         if not robot_cell_free(cand_x, cand_y):
             continue
         candidate_score = score(cand_x, cand_y, cand_theta)
+        scored.append(((dx, dy, dtheta), candidate_score))
         if candidate_score > best_score:
             best_score = candidate_score
             best_offset = (dx, dy, dtheta)
@@ -358,6 +360,24 @@ def match_pose(
     if best_offset is None:
         return pose.copy(), None
     if best_score < min_hit_frac or best_score < score_before + min_improve:
+        return pose.copy(), None
+    # Ambiguity gate: the winner must beat the best *distinct* candidate
+    # (outside 0.15 m / 0.06 rad of the winner) by at least min_margin, so
+    # ties along a wall (sliding scores equally) never produce a correction.
+    # Blocked/out-of-bounds robot cells were pre-filtered above and can
+    # never win; a blocked current pose simply falls through unchanged.
+    wdx, wdy, wdtheta = best_offset
+    distinct_best = max(
+        (
+            s
+            for (odx, ody, odtheta), s in scored
+            if math.hypot(odx - wdx, ody - wdy) > 0.15 or abs(odtheta - wdtheta) > 0.06
+        ),
+        default=None,
+    )
+    if distinct_best is not None and best_score - distinct_best < min_margin:
+        return pose.copy(), None
+    if not robot_cell_free(pose.x + wdx, pose.y + wdy):
         return pose.copy(), None
 
     dx, dy, dtheta = best_offset

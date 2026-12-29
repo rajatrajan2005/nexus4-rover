@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import random
 import unittest
 
 from nav_core import LidarScan, OccupancyGrid, Pose, match_pose
@@ -45,6 +46,40 @@ def scan_from(true_pose: Pose) -> LidarScan:
     return LidarScan(readings)
 
 
+def scan_from_single_wall(true_pose: Pose) -> LidarScan:
+    """Hand-built scan against only the bottom wall rect (0,0)-(10,0.3).
+
+    Rays are intersected directly with that rect (slab method); rays that
+    miss it are invalid/no-return, so no other wall can disambiguate x.
+    """
+    x1, y1, x2, y2 = 0.0, 0.0, 10.0, 0.3
+    readings = []
+    for i in range(360):
+        angle_rel = -math.pi + i * math.radians(1)
+        world = true_pose.theta + angle_rel
+        dx, dy = math.cos(world), math.sin(world)
+        tmin, tmax = -math.inf, math.inf
+        hit = True
+        for origin, direction, lo, hi in (
+            (true_pose.x, dx, x1, x2),
+            (true_pose.y, dy, y1, y2),
+        ):
+            if abs(direction) < 1e-12:
+                if origin < lo or origin > hi:
+                    hit = False
+                    break
+            else:
+                ta = (lo - origin) / direction
+                tb = (hi - origin) / direction
+                if ta > tb:
+                    ta, tb = tb, ta
+                tmin = max(tmin, ta)
+                tmax = min(tmax, tb)
+        dist = tmin if (hit and tmax >= tmin and tmin > 0) else 8.0
+        readings.append((angle_rel, dist, hit and tmax >= tmin and 0 < dist < 8.0))
+    return LidarScan(readings)
+
+
 class TestMatchPose(unittest.TestCase):
     def test_recovers_perturbed_pose(self):
         true = Pose(3.0, 4.0, 0.5)
@@ -64,6 +99,64 @@ class TestMatchPose(unittest.TestCase):
     def test_too_few_points_no_correction(self):
         scan = LidarScan([(0.0, 2.0, True)] * 5)
         corrected, info = match_pose(room_grid(), Pose(3, 4, 0), scan)
+        self.assertIsNone(info)
+
+    def test_single_wall_ambiguity_no_correction(self):
+        # Only a bottom wall rect in an otherwise empty 10x8 grid: sliding
+        # along x scores equally -> margin gate must reject every offset.
+        g = OccupancyGrid(10, 8, 0.1)
+        g.add_rect_obstacle(0, 0, 10, 0.3)
+        true = Pose(5.0, 3.0, -math.pi / 2)  # facing the wall
+        est = Pose(5.3, 3.1, -math.pi / 2)
+        scan = scan_from_single_wall(true)
+        est_before = (est.x, est.y, est.theta)
+        readings_before = list(scan.readings)
+        cells_before = [[g.get(cx, cy) for cx in range(g.cols)] for cy in range(g.rows)]
+        corrected, info = match_pose(g, est, scan)
+        self.assertIsNone(info)
+        # match_pose must not mutate its inputs.
+        self.assertEqual((est.x, est.y, est.theta), est_before)
+        self.assertEqual(scan.readings, readings_before)
+        self.assertEqual(
+            [[g.get(cx, cy) for cx in range(g.cols)] for cy in range(g.rows)],
+            cells_before,
+        )
+
+    def test_blocked_candidate_never_selected(self):
+        # Estimate inside/next to the interior rect wall of room_grid():
+        # an accepted correction must never land the robot cell on an
+        # OCCUPIED cell; with no correction the pose is returned unchanged.
+        grid = room_grid()
+        est = Pose(5.0, 3.65, 0.0)  # inside interior rect y 3.5..3.8
+        corrected, info = match_pose(grid, est, scan_from(Pose(3, 4, 0.5)))
+        if info is not None:
+            cx, cy = grid.world_to_cell(corrected.x, corrected.y)
+            self.assertNotEqual(grid.get(cx, cy), OccupancyGrid.OCCUPIED)
+        else:
+            self.assertEqual(corrected, est)
+        # Accepted-correction path: estimate inside the rect near its west
+        # end, true pose just north of the rect within reach (dy=+0.3).
+        est2 = Pose(4.2, 3.65, 0.5)
+        corrected2, info2 = match_pose(grid, est2, scan_from(Pose(4.2, 3.95, 0.5)))
+        self.assertIsNotNone(info2)
+        cx, cy = grid.world_to_cell(corrected2.x, corrected2.y)
+        self.assertNotEqual(grid.get(cx, cy), OccupancyGrid.OCCUPIED)
+
+    def test_systematic_rotation_beyond_search_no_correction(self):
+        # Scan generated at true theta+0.24 rad (outside +-0.12 search):
+        # safe failure = no correction, never a wrong snap. (Review Focus #3)
+        # NB: +0.20 at this pose leaves margin 0.058 (passes the 0.05 gate);
+        # +0.24 plateaus (margin 0.000) and must be rejected by the gate.
+        shifted = Pose(3.0, 4.0, 0.5 + 0.24)
+        corrected, info = match_pose(room_grid(), Pose(3.0, 4.0, 0.5), scan_from(shifted))
+        self.assertIsNone(info)
+
+    def test_diluted_scan_no_correction(self):
+        # 80% random points + 20% true wall points: below min_hit_frac lift.
+        rng = random.Random(7)
+        pts = [(rng.uniform(-math.pi, math.pi), rng.uniform(0.5, 7.5), True) for _ in range(80)]
+        pts += [r for r in scan_from(Pose(3, 4, 0.5)).readings if r[2]][:20]
+        corrected, info = match_pose(room_grid(), Pose(3.25, 3.8, 0.58), LidarScan(pts))
         self.assertIsNone(info)
 
 

@@ -1492,7 +1492,9 @@ class TouchMenu:
                 fb.fill(px - 1, py - 1, px + 2, py + 2, color)
                 drawn += 1
         if drawn == 0:
-            fb.text_centered(x1, x2, cy - 3, "NO LIDAR", 1, GREY)
+            # Below the centre marker (drawn next): centred on cy would put
+            # the rover dot/tick right across the middle of the text.
+            fb.text_centered(x1, x2, cy + 8, "NO LIDAR", 1, GREY)
 
         fb.dot(cx, cy, 4, WHITE)
         fb.fill(cx - 1, cy - 11, cx + 2, cy - 4, WHITE)

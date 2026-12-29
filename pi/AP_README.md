@@ -153,6 +153,16 @@ buttons have rounded corners and a 2 px border, with press feedback.
 Headings/buttons stay uppercase brand style, but SSIDs, status messages and
 terminal text preserve real case (lowercase font glyphs + `text_raw`).
 
+A corner LiDAR minimap sits in the left rail of the main screen (width
+≥700 px; narrower screens keep the full-width buttons as before): live
+scan points plotted robot-centred with forward up, rotating as the rover
+turns (≤200 stride-downsampled points, colour-banded by distance), with
+range rings, a centre rover marker, and `LIVE` / range / `HDG` labels; an
+empty or absent scan shows `NO LIDAR`. Range is
+`navigation.minimap_range_m` in `tour_map.json` (default 5.0 m, clamped
+2–12 m). Main screen only — nothing is drawn on the
+network/password/DEBUG screens.
+
 If taps land mirrored or rotated, use `--invert-x`, `--invert-y`, `--swap-xy`.
 Tap events are logged to the journal (`TAP (x,y) -> action [label]`):
 `journalctl -u nexus4-touch -f`.
@@ -253,10 +263,10 @@ To auto-start the Pi touchscreen menu on boot (installed on the Pi):
 Headless verification tests (no display needed):
 ```bash
 python3 test_wifi_link.py          # motor command mapping + keepalive + stop
-python3 test_wifi_manager.py       # nmcli scan parsing, security/signal helpers, connect wrapper (29 tests)
+python3 test_wifi_manager.py       # nmcli scan parsing, security/signal helpers, connect wrapper (31 tests)
 python3 test_rover_telemetry.py    # probe_health, always-send E-STOP, nav progress
 python3 test_tour_nav.py           # all 4 destinations via the GUI's navigation stack
-python3 test_touch_fb.py           # touchscreen UI: DEBUG/True-case, network pager, E-STOP latch (53 tests)
+python3 test_touch_fb.py           # touchscreen UI: DEBUG/True-case, network pager, E-STOP latch, minimap (65 tests)
 python3 simulator.py               # independent 2D raycast simulator
 ```
 
@@ -363,6 +373,11 @@ no battery-voltage sensor or wheel encoders yet (`/odom` reads zero).
   false` in `tour_map.json`) pending tape calibration of the real map and the
   staged live validation in §6. Do not claim it live-validated until that
   has happened at the rover.
+
+- Corner LiDAR minimap landed locally 2026-12-29 (main-screen left rail,
+  robot-centred rotating points, `navigation.minimap_range_m` 5.0 default;
+  preview-rendered and local suites GREEN) — **live on-glass check pending
+  at next Pi deploy**; not yet deployed to the Pi.
 
 Deferred, not yet implemented: manual SSID entry on the network screen,
 hold-to-repeat on the DEL key, dirty-redraw flicker fix, and a LiDAR

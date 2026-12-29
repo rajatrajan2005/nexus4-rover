@@ -21,6 +21,7 @@ from pathlib import Path
 # Root-owned copies installed by install_sudoers.sh (never run user-writable files as root)
 STOP_AP = Path("/usr/local/sbin/nexus4-stop-ap.sh")
 SETUP_AP = Path("/usr/local/sbin/nexus4-setup-ap.sh")
+WIFI_CONNECT = Path("/usr/local/sbin/nexus4-wifi-connect.sh")
 
 SUDO = "sudo -n"
 
@@ -235,14 +236,32 @@ def scan_networks() -> list[dict[str, str]]:
 
 
 def connect(ssid: str, password: str | None = None) -> tuple[bool, str]:
-    """Connect wlan0 to a Wi-Fi network (saved/open networks need no password)."""
-    q = shlex.quote(ssid)
-    if password:
-        cmd = f"nmcli dev wifi connect {q} password {shlex.quote(password)}"
-    else:
-        cmd = f"nmcli dev wifi connect {q}"
-    ok, out = _run(cmd, 35)
-    return ok, (f"Connected to {ssid}" if ok else "Connect failed: " + out)
+    """Connect wlan0 to a Wi-Fi network (saved/open networks need no password).
+
+    Adding a NEW system connection needs root (NetworkManager polkit), so
+    this goes through the root-owned wrapper via sudo -n with SSID+password
+    on stdin — the password never appears in argv/ps.
+    """
+    try:
+        p = subprocess.run(
+            ["sudo", "-n", "/usr/bin/bash", str(WIFI_CONNECT)],
+            input=f"{ssid}\n{password or ''}\n",
+            capture_output=True,
+            text=True,
+            timeout=35,
+        )
+        out = ((p.stdout or "") + (p.stderr or "")).strip()
+        ok = p.returncode == 0
+    except subprocess.TimeoutExpired:
+        return False, "Connect timed out"
+    except Exception as exc:  # noqa: BLE001 - surface any launch failure to the UI
+        return False, f"Connect failed: {exc}"
+    if ok:
+        return True, f"Connected to {ssid}"
+    msg = "Connect failed: " + (out[-600:] or "unknown error")
+    if "Not authorized" in out:
+        msg += " (Wi-Fi add blocked — re-run install_sudoers.sh on the Pi)"
+    return False, msg
 
 
 if __name__ == "__main__":

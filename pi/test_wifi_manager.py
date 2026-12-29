@@ -441,5 +441,48 @@ class HelperAndLegacyTest(unittest.TestCase):
             self.assertEqual(wifi_manager.saved_ssids(), set())
 
 
+class ConnectTest(unittest.TestCase):
+    """connect() must use the root-owned wrapper via sudo -n, password on stdin only."""
+
+    def _connect(self, ssid, password=None, *, rc=0, out="ok"):
+        import subprocess as _sp
+
+        done = _sp.CompletedProcess(args=[], returncode=rc, stdout=out, stderr="")
+        with mock.patch.object(wifi_manager.subprocess, "run", return_value=done) as run_mock:
+            result = wifi_manager.connect(ssid, password)
+        return result, run_mock
+
+    def test_connect_uses_sudo_wrapper_argv_and_stdin_password(self) -> None:
+        (ok, msg), run_mock = self._connect("HomeNet", "s3cret; rm -rf /")
+        self.assertTrue(ok, msg)
+        args, kwargs = run_mock.call_args
+        argv = args[0]
+        self.assertEqual(argv[:3], ["sudo", "-n", "/usr/bin/bash"])
+        self.assertTrue(argv[3].endswith("nexus4-wifi-connect.sh"), argv)
+        # Password must never appear in argv (no ps exposure).
+        self.assertFalse(any("s3cret" in str(a) for a in argv), argv)
+        self.assertEqual(kwargs["input"], "HomeNet\ns3cret; rm -rf /\n")
+        self.assertEqual(kwargs["timeout"], 35)
+
+    def test_connect_metachar_ssid_passed_verbatim_on_stdin(self) -> None:
+        ssid = 'a b";$(touch /tmp/pwned)'
+        (_ok, _msg), run_mock = self._connect(ssid, 'p"w;$(id)')
+        _args, kwargs = run_mock.call_args
+        self.assertEqual(kwargs["input"], ssid + '\np"w;$(id)\n')
+
+    def test_open_connect_sends_empty_password_line(self) -> None:
+        (ok, _msg), run_mock = self._connect("Open Guest")
+        self.assertTrue(ok)
+        _args, kwargs = run_mock.call_args
+        self.assertEqual(kwargs["input"], "Open Guest\n\n")
+
+    def test_not_authorized_maps_to_actionable_message(self) -> None:
+        (ok, msg), _ = self._connect(
+            "NewNet", "pw", rc=1, out="Failed to add or activate new connection: Not authorized"
+        )
+        self.assertFalse(ok)
+        self.assertIn("install_sudoers", msg)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

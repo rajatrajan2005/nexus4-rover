@@ -270,6 +270,109 @@ class OccupancyGrid:
         return best
 
 
+def match_pose(
+    grid: OccupancyGrid,
+    pose: Pose,
+    scan: LidarScan,
+    *,
+    max_range: float = 8.0,
+    search_xy_m: float = 0.3,
+    search_theta_rad: float = 0.12,
+    xy_step_m: float = 0.1,
+    theta_step_rad: float = 0.04,
+    min_hit_frac: float = 0.35,
+    min_improve: float = 0.10,
+    min_margin: float = 0.05,
+    min_points: int = 40,
+    max_points: int = 120,
+    min_dist_m: float = 0.15,
+) -> Tuple[Pose, Optional[dict]]:
+    """Score a lattice of small pose offsets against the uninflated grid.
+
+    Score(candidate) is the fraction of usable scan endpoints landing on an
+    OCCUPIED, in-bounds cell. On acceptance returns the winning pose and an
+    info dict; otherwise returns (a copy of pose, None). Never mutates inputs.
+    """
+    if xy_step_m <= 0 or theta_step_rad <= 0 or max_points <= 0:
+        raise ValueError("step sizes and max_points must be positive")
+    if search_xy_m < 0 or search_theta_rad < 0:
+        raise ValueError("search window must be non-negative")
+
+    points: List[Tuple[float, float]] = []
+    for angle_rel, dist, valid in scan.readings:
+        if not valid or dist is None:
+            continue
+        dist = float(dist)
+        if min_dist_m <= dist < max_range:
+            points.append((float(angle_rel), dist))
+    if len(points) > max_points:
+        stride = int(math.ceil(len(points) / max_points))
+        points = points[::stride]
+    if len(points) < min_points:
+        return pose.copy(), None
+    n_points = len(points)
+
+    def score(candidate_x: float, candidate_y: float, candidate_theta: float) -> float:
+        hits = 0
+        for angle_rel, dist in points:
+            angle = candidate_theta + angle_rel
+            hit_x = candidate_x + dist * math.cos(angle)
+            hit_y = candidate_y + dist * math.sin(angle)
+            hit_cx, hit_cy = grid.world_to_cell(hit_x, hit_y)
+            if grid.in_bounds(hit_cx, hit_cy) and grid.get(hit_cx, hit_cy) == grid.OCCUPIED:
+                hits += 1
+        return hits / n_points
+
+    def robot_cell_free(candidate_x: float, candidate_y: float) -> bool:
+        cx, cy = grid.world_to_cell(candidate_x, candidate_y)
+        return grid.in_bounds(cx, cy) and grid.get(cx, cy) != grid.OCCUPIED
+
+    def lattice(limit: float, step: float) -> List[float]:
+        # Largest |offset| <= limit; epsilon guards float division (0.3/0.1 < 3).
+        count = int(math.floor(limit / step + 1e-6))
+        return [round(i * step, 10) for i in range(-count, count + 1)]
+
+    offsets = [
+        (dx, dy, dtheta)
+        for dx in lattice(search_xy_m, xy_step_m)
+        for dy in lattice(search_xy_m, xy_step_m)
+        for dtheta in lattice(search_theta_rad, theta_step_rad)
+    ]
+    # Visit smallest offsets first so score ties prefer moving least.
+    offsets.sort(key=lambda o: (math.hypot(o[0], o[1]), abs(o[2])))
+
+    score_before = score(pose.x, pose.y, pose.theta)
+    best_score = -1.0
+    best_offset: Optional[Tuple[float, float, float]] = None
+    for dx, dy, dtheta in offsets:
+        cand_x = pose.x + dx
+        cand_y = pose.y + dy
+        cand_theta = normalize_angle(pose.theta + dtheta)
+        if not robot_cell_free(cand_x, cand_y):
+            continue
+        candidate_score = score(cand_x, cand_y, cand_theta)
+        if candidate_score > best_score:
+            best_score = candidate_score
+            best_offset = (dx, dy, dtheta)
+
+    if best_offset is None:
+        return pose.copy(), None
+    if best_score < min_hit_frac or best_score < score_before + min_improve:
+        return pose.copy(), None
+
+    dx, dy, dtheta = best_offset
+    corrected = Pose(pose.x + dx, pose.y + dy, normalize_angle(pose.theta + dtheta))
+    info = {
+        "score_before": float(score_before),
+        "score_after": float(best_score),
+        "dx": float(dx),
+        "dy": float(dy),
+        "dtheta": float(dtheta),
+        "n_points": int(n_points),
+    }
+    return corrected, info
+
+
 def astar(grid: OccupancyGrid, start: Point, goal: Point) -> List[Point]:
     """A* path planner on an OccupancyGrid.
 
@@ -732,6 +835,7 @@ __all__ = [
     "PurePursuit",
     "Navigator",
     "astar",
+    "match_pose",
     "DEMO_MAP",
     "load_tour_config",
     "normalize_angle",

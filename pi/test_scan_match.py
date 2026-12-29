@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import math
 import random
 import unittest
@@ -213,6 +215,123 @@ class TestScanMatchConfig(unittest.TestCase):
         self.assertEqual(nav._scan_match_cfg["min_improve"], 0.10)
         self.assertEqual(nav._scan_match_cfg["min_margin"], 0.05)
         self.assertEqual(nav._last_match_t, 0.0)
+
+
+class _FakeRover:  # not SimHardware -> matching eligible
+    connected = True
+
+    def stop(self):  # noqa: D102
+        pass
+
+
+class _FakeLidar:
+    def __init__(self, true_pose: Pose):
+        self._true_pose = true_pose
+
+    def latest_scan(self) -> LidarScan:
+        return scan_from(self._true_pose)
+
+
+def _nav_with(overrides: dict, true_pose: Pose, use_sim: bool = False):
+    """TourNavigator on the synthetic room map (so scan_from() aligns with
+    match_grid), with scan_match config merged from overrides."""
+    import copy
+
+    from tour_gui import SimHardware, TourNavigator, load_config
+
+    cfg = copy.deepcopy(load_config())
+    cfg["grid"] = dict(room_cfg()["grid"])
+    cfg["known_obstacles"] = copy.deepcopy(room_cfg()["known_obstacles"])
+    scan_match = {
+        "enabled": True,
+        "period_s": 1.0,
+        "search_xy_m": 0.3,
+        "search_theta_rad": 0.12,
+        "xy_step_m": 0.1,
+        "theta_step_rad": 0.04,
+        "min_hit_frac": 0.35,
+        "min_improve": 0.10,
+        "min_margin": 0.05,
+    }
+    scan_match.update(overrides)
+    cfg.setdefault("navigation", {})["scan_match"] = scan_match
+    cfg["start_pose"] = {"x": true_pose.x, "y": true_pose.y, "theta": true_pose.theta}
+    if use_sim:
+        hw = SimHardware(cfg)
+        return TourNavigator(cfg, hw, hw)
+    return TourNavigator(cfg, _FakeRover(), _FakeLidar(true_pose))
+
+
+def _perturbed(true: Pose) -> Pose:
+    return Pose(true.x + 0.25, true.y - 0.2, true.theta + 0.08)
+
+
+class TestMaybeScanMatch(unittest.TestCase):
+    def test_maybe_scan_match_corrects_pose(self):
+        true = Pose(3.0, 4.0, 0.5)
+        nav = _nav_with({"enabled": True, "period_s": 0.0}, true)
+        nav.pose = _perturbed(true)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = nav._maybe_scan_match(scan_from(true), now=100.0)
+        self.assertTrue(result)
+        self.assertLess(math.hypot(nav.pose.x - true.x, nav.pose.y - true.y), 0.12)
+        snap = nav.snapshot()
+        self.assertIsNotNone(snap["loc_score"])
+        self.assertIsNotNone(snap["loc_correction"])
+        self.assertEqual(len(snap["loc_correction"]), 3)
+        self.assertIn("SCANMATCH", out.getvalue())
+        self.assertEqual(nav._last_match_t, 100.0)
+        cx, cy = nav.match_grid.world_to_cell(nav.pose.x, nav.pose.y)
+        self.assertNotEqual(nav.match_grid.get(cx, cy), OccupancyGrid.OCCUPIED)
+
+    def test_maybe_scan_match_throttle(self):
+        true = Pose(3.0, 4.0, 0.5)
+        nav = _nav_with({"enabled": True, "period_s": 10.0}, true)
+        nav.pose = _perturbed(true)
+        self.assertTrue(nav._maybe_scan_match(scan_from(true), now=100.0))
+        # Re-perturb: a call 1 s later (inside the 10 s period) is a no-op.
+        nav.pose = _perturbed(true)
+        before = (nav.pose.x, nav.pose.y, nav.pose.theta)
+        self.assertFalse(nav._maybe_scan_match(scan_from(true), now=101.0))
+        self.assertEqual((nav.pose.x, nav.pose.y, nav.pose.theta), before)
+        self.assertEqual(nav._last_match_t, 100.0)
+        # Once the period has elapsed the match applies again.
+        self.assertTrue(nav._maybe_scan_match(scan_from(true), now=110.0))
+        self.assertEqual(nav._last_match_t, 110.0)
+
+    def test_maybe_scan_match_attempt_throttles_even_when_rejected(self):
+        # A gates-rejected attempt still stamps _last_match_t, so the next
+        # call inside the period is throttled even with a correctable pose.
+        true = Pose(3.0, 4.0, 0.5)
+        nav = _nav_with({"enabled": True, "period_s": 10.0}, true)
+        nav.pose = Pose(true.x, true.y, true.theta)
+        self.assertFalse(nav._maybe_scan_match(scan_from(true), now=100.0))
+        self.assertEqual(nav._last_match_t, 100.0)
+        nav.pose = _perturbed(true)
+        before = (nav.pose.x, nav.pose.y, nav.pose.theta)
+        self.assertFalse(nav._maybe_scan_match(scan_from(true), now=101.0))
+        self.assertEqual((nav.pose.x, nav.pose.y, nav.pose.theta), before)
+
+    def test_maybe_scan_match_disabled(self):
+        true = Pose(3.0, 4.0, 0.5)
+        nav = _nav_with({"enabled": False, "period_s": 0.0}, true)
+        nav.pose = _perturbed(true)
+        before = (nav.pose.x, nav.pose.y, nav.pose.theta)
+        self.assertFalse(nav._maybe_scan_match(scan_from(true), now=100.0))
+        self.assertEqual((nav.pose.x, nav.pose.y, nav.pose.theta), before)
+        self.assertEqual(nav._last_match_t, 0.0)
+        self.assertIsNone(nav.snapshot()["loc_score"])
+
+    def test_maybe_scan_match_skips_simhardware(self):
+        true = Pose(3.0, 4.0, 0.5)
+        nav = _nav_with({"enabled": True, "period_s": 0.0}, true, use_sim=True)
+        nav.pose = _perturbed(true)
+        before = (nav.pose.x, nav.pose.y, nav.pose.theta)
+        self.assertFalse(nav._maybe_scan_match(scan_from(true), now=100.0))
+        self.assertEqual((nav.pose.x, nav.pose.y, nav.pose.theta), before)
+        self.assertEqual(nav._last_match_t, 0.0)
+        self.assertIsNone(nav.snapshot()["loc_score"])
 
 
 if __name__ == "__main__":

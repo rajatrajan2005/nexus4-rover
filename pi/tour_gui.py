@@ -34,7 +34,7 @@ from typing import Any
 
 import nav_core
 from lidar_c1 import RPLidarC1, find_lidar_port
-from nav_core import LidarScan, OccupancyGrid, Pose, PurePursuit, astar
+from nav_core import LidarScan, OccupancyGrid, Pose, PurePursuit, astar, match_pose
 from wifi_link import DEFAULT_ESP_IP, WifiRover
 
 HERE = Path(__file__).resolve().parent
@@ -300,6 +300,42 @@ class TourNavigator:
         self.pose.x = min(max(self.pose.x, 0.0), g["width_m"])
         self.pose.y = min(max(self.pose.y, 0.0), g["height_m"])
 
+    def _maybe_scan_match(self, scan: LidarScan, now: float | None = None) -> bool:
+        """Correct self.pose from scan matching; True iff a correction applied.
+
+        Runs on the _run thread only (same as _update_pose); status writes
+        take self._lock. _last_match_t stamps every attempt (accepted or
+        rejected by the match gates) so attempts throttle to period_s.
+        """
+        cfg = self._scan_match_cfg
+        if not cfg.get("enabled", False):
+            return False
+        if isinstance(self.rover, SimHardware):
+            return False
+        if now is None:
+            now = time.monotonic()
+        if now - self._last_match_t < cfg.get("period_s", 1.0):
+            return False
+        self._last_match_t = now
+        # Task 3's whitelist already carries max_range (scan_match.max_range
+        # falling back to grid.lidar_max_range_m, default 8.0); the rest of
+        # the keys map 1:1 onto match_pose kwargs.
+        kwargs = {k: v for k, v in cfg.items() if k not in ("enabled", "period_s")}
+        corrected, info = match_pose(self.match_grid, self.pose, scan, **kwargs)
+        if info is None:
+            return False
+        self.pose = corrected
+        with self._lock:
+            self.status["loc_score"] = info["score_after"]
+            self.status["loc_correction"] = (info["dx"], info["dy"], info["dtheta"])
+        print(
+            f"SCANMATCH dx={info['dx']:+.2f} dy={info['dy']:+.2f} "
+            f"dth={info['dtheta']:+.2f} "
+            f"score {info['score_before']:.2f}->{info['score_after']:.2f}",
+            flush=True,
+        )
+        return True
+
     def _run(self, dest_key: str) -> None:
         dest = self.cfg["destinations"][dest_key]
         goal = (float(dest["x"]), float(dest["y"]))
@@ -324,6 +360,7 @@ class TourNavigator:
                     return
 
                 scan = self.lidar.latest_scan()
+                self._maybe_scan_match(scan)
                 npts = len(scan.readings) if hasattr(scan, "readings") else 0
                 self.grid = self._fresh_grid()
                 if npts > 0:

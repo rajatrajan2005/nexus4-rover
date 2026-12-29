@@ -20,6 +20,7 @@
     "obstacle_stop_distance_m": 0.45,
     "obstacle_slow_distance_m": 0.9,
     "control_hz": 20,
+    "minimap_range_m": 5.0,
     "scan_match": {
       "enabled": false,
       "period_s": 1.0,

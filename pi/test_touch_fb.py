@@ -8,6 +8,7 @@ no touchscreen and no Pi hardware needed.  Run with:
 
 from __future__ import annotations
 
+import math
 import struct
 import threading
 import time
@@ -1111,6 +1112,42 @@ class FixPassTests(MenuTestCase):
         self.assertNotIn("key:A", out)
         self.assertNotIn("[A]", out)
         self.assertNotIn("[a]", out)
+
+
+class MinimapLayoutTests(MenuTestCase):
+    def test_rail_layout_geometry(self):
+        menu, nav, fb = self.make_menu()
+        x1, y1, x2, y2 = menu.minimap_box
+        self.assertEqual(x2 - x1, y2 - y1)                 # square
+        self.assertGreaterEqual(x2 - x1, 180)
+        self.assertLessEqual(x2 - x1, 240)
+        self.assertEqual(menu.minimap_center, ((x1 + x2) // 2, (y1 + y2) // 2))
+        self.assertAlmostEqual(menu.minimap_px_per_m,
+                               ((x2 - x1) / 2 - 4) / menu.minimap_range_m, places=6)
+        self.assertEqual(menu.minimap_range_m, 5.0)        # tour_map.json default
+        for b in menu.buttons:
+            if b[4].startswith("go:"):
+                self.assertGreaterEqual(b[0], x2 + 4)      # no rail overlap
+                self.assertLessEqual(b[2], fb.width - 8)
+        # header buttons unchanged in position logic: estop right edge at
+        # width-pad, with pad = max(8, width//64) as in _layout_main.
+        pad = max(8, fb.width // 64)
+        self.assertEqual(btn(menu, "estop")[2], fb.width - pad)
+
+    def test_ring_offsets_present(self):
+        menu, nav, fb = self.make_menu()
+        self.assertGreaterEqual(len(menu._minimap_ring_offsets), 80)
+        radii = {round(math.hypot(dx, dy)) for dx, dy in menu._minimap_ring_offsets}
+        self.assertGreaterEqual(len(radii), 2)
+
+    def test_no_rail_below_700_width(self):
+        menu, nav, fb = self.make_menu(width=640, height=600)
+        self.assertIsNone(menu.minimap_box)
+        self.assertEqual(menu._rail_w, 0)
+        self.assertEqual(menu._minimap_ring_offsets, [])
+        pad = max(8, fb.width // 64)
+        go_x1 = [b[0] for b in menu.buttons if b[4].startswith("go:")]
+        self.assertEqual(min(go_x1), pad)                  # full-width as before
 
 
 if __name__ == "__main__":

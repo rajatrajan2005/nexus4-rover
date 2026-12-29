@@ -713,6 +713,14 @@ class TouchMenu:
         self._layout_screen: str | None = None
         self.sub_scale = 1
         self.pwd_box = (0, 0, 0, 0)
+        # Minimap geometry (set by _layout_main; None/empty until then,
+        # and when the rail is disabled on narrow screens).
+        self.minimap_box: tuple[int, int, int, int] | None = None
+        self.minimap_center: tuple[int, int] = (0, 0)
+        self.minimap_px_per_m: float = 0.0
+        self.minimap_range_m: float = 5.0
+        self._minimap_ring_offsets: list[tuple[int, int]] = []
+        self._rail_w: int = 0
         # Network-screen pager / busy state
         self.net_offset = 0
         self._net_busy = False
@@ -751,7 +759,47 @@ class TouchMenu:
 
         top = self.status_box[3] + gap
         bottom = self.footer[1] - gap
-        gw = (w - 2 * pad - gap) // 2
+
+        # Left rail for the corner minimap: destination grid shifts right
+        # and narrows by rail_w. No rail below 700 px wide.
+        rail_w = min(240, max(180, w // 5)) if w >= 700 else 0
+        self._rail_w = rail_w
+        nav_cfg = self.cfg.get("navigation", {})
+        if not isinstance(nav_cfg, dict):
+            nav_cfg = {}
+        raw = nav_cfg.get("minimap_range_m", 5.0)
+        try:
+            range_m = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 5.0
+        except Exception:
+            range_m = 5.0
+        if not math.isfinite(range_m):
+            range_m = 5.0
+        range_m = min(12.0, max(2.0, range_m))
+        self.minimap_range_m = range_m
+        if rail_w:
+            side = rail_w
+            mx1, my1 = pad, top
+            mx2, my2 = mx1 + side, my1 + side
+            self.minimap_box = (mx1, my1, mx2, my2)
+            self.minimap_center = ((mx1 + mx2) // 2, (my1 + my2) // 2)
+            self.minimap_px_per_m = ((mx2 - mx1) / 2 - 4) / range_m
+            clip_r = side / 2 - 3
+            offsets: list[tuple[int, int]] = []
+            for count, frac in ((36, 0.5), (48, 1.0)):
+                r = clip_r * frac
+                for i in range(count):
+                    ang = 2 * math.pi * i / count
+                    offsets.append((round(r * math.cos(ang)), round(r * math.sin(ang))))
+            self._minimap_ring_offsets = offsets
+            content_x1 = pad + rail_w + gap
+        else:
+            self.minimap_box = None
+            self.minimap_center = (0, 0)
+            self.minimap_px_per_m = 0.0
+            self._minimap_ring_offsets = []
+            content_x1 = pad
+
+        gw = (w - pad - content_x1 - gap) // 2
         gh = (bottom - top - gap) // 2
         self.font_scale = max(2, min(6, gw // 22))
         self.small_scale = max(1, self.font_scale // 2)
@@ -761,7 +809,7 @@ class TouchMenu:
         self.buttons = []
         for idx, key in enumerate(sorted(self.cfg["destinations"])):
             row, col = divmod(idx, 2)
-            x1 = pad + col * (gw + gap)
+            x1 = content_x1 + col * (gw + gap)
             y1 = top + row * (gh + gap)
             x2, y2 = x1 + gw, y1 + gh
             label = f"{key}. {self.cfg['destinations'][key]['name']}"

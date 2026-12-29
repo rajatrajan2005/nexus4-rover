@@ -1413,6 +1413,101 @@ class TouchMenu:
             elif fill_w > 0:
                 fb.fill(bx1, by1, bx1 + fill_w, by2, state_color)
 
+    def _draw_minimap(self, readings, theta: float) -> None:
+        """Corner LiDAR minimap in the left rail (main screen only).
+
+        Robot-centred, forward = up: readings are heading-relative
+        (0 = ahead, CCW+), so a point to the rover's left (a=+pi/2) lands
+        left of centre via px = cx - sin(a)*d*px_per_m (and the world
+        rotates around the rover as it turns, with no pose math here).
+        """
+        if self.minimap_box is None:
+            return
+        fb = self.fb
+        x1, y1, x2, y2 = self.minimap_box
+        cx, cy = self.minimap_center
+        side = x2 - x1
+        radius = min(12, max(4, side // 12))
+        fb.fill_rounded(x1, y1, x2, y2, BORDER, radius=radius)
+        fb.fill_rounded(x1 + 2, y1 + 2, x2 - 2, y2 - 2, PANEL,
+                        radius=max(1, radius - 2))
+        for dx, dy in self._minimap_ring_offsets or []:
+            fb.fill(cx + dx, cy + dy, cx + dx + 2, cy + dy + 2, GREY)
+
+        try:
+            range_m = float(self.minimap_range_m)
+        except (TypeError, ValueError):
+            range_m = 5.0
+        if not math.isfinite(range_m) or range_m <= 0:
+            range_m = 5.0
+        try:
+            px_per_m = float(self.minimap_px_per_m)
+        except (TypeError, ValueError):
+            px_per_m = 0.0
+        if not math.isfinite(px_per_m) or px_per_m <= 0:
+            px_per_m = 0.0
+
+        if isinstance(readings, (list, tuple)):
+            items = readings
+        elif readings is None:
+            items = []
+        else:
+            try:
+                items = list(readings)
+            except Exception:
+                items = []
+        stride = (len(items) + 199) // 200 if len(items) > 200 else 1
+        clip_r = max(0.0, side / 2 - 3)
+        clip_r2 = clip_r * clip_r
+        drawn = 0
+        if px_per_m > 0:
+            for reading in items[::stride]:
+                try:
+                    angle, dist, valid = reading
+                except (TypeError, ValueError):
+                    continue
+                if not valid:
+                    continue
+                try:
+                    angle_f = float(angle)
+                    dist_f = float(dist)
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(angle_f) and math.isfinite(dist_f)):
+                    continue
+                if dist_f < 0.15 or dist_f >= range_m:
+                    continue
+                off_x = -math.sin(angle_f) * dist_f * px_per_m
+                off_y = -math.cos(angle_f) * dist_f * px_per_m
+                if off_x * off_x + off_y * off_y > clip_r2:
+                    continue
+                px = int(round(cx + off_x))
+                py = int(round(cy + off_y))
+                if dist_f < 1.5:
+                    color = YELLOW
+                elif dist_f < 3.0:
+                    color = WHITE
+                else:
+                    color = CYAN
+                fb.fill(px - 1, py - 1, px + 2, py + 2, color)
+                drawn += 1
+        if drawn == 0:
+            fb.text_centered(x1, x2, cy - 3, "NO LIDAR", 1, GREY)
+
+        fb.dot(cx, cy, 4, WHITE)
+        fb.fill(cx - 1, cy - 11, cx + 2, cy - 4, WHITE)
+
+        fb.text(x1 + 6, y1 + 5, "LIVE", 1, CYAN)
+        fb.text(x1 + 6, y2 - 12, f"{range_m:g}M", 1, GREY)
+        try:
+            theta_f = float(theta)
+        except (TypeError, ValueError):
+            theta_f = 0.0
+        if not math.isfinite(theta_f):
+            theta_f = 0.0
+        deg = int(round(math.degrees(theta_f))) % 360
+        fb.text(x1 + 6, y2 + 6, f"HDG {deg}", 1, WHITE)
+
     # ------------------------------------------------------------------
     # Main draw
     # ------------------------------------------------------------------
@@ -1437,10 +1532,14 @@ class TouchMenu:
             s["link"] = wifi_manager.mode_summary()
         # Live LiDAR point count even when idle, so the status dot/footer tell
         # the truth at a glance (snapshot only updates lidar_pts while driving).
+        # Fetched once per frame and reused for the minimap below; on failure
+        # the snapshot lidar_pts value stands, exactly as before.
+        scan_readings: list = []
         try:
-            s["lidar_pts"] = len(self.nav.lidar.latest_scan().readings)
+            scan_readings = list(self.nav.lidar.latest_scan().readings)
+            s["lidar_pts"] = len(scan_readings)
         except Exception:
-            pass
+            scan_readings = []
         # DEBUG is blocked while driving: auto-close if a drive started
         # while the console was open.
         if self.screen == "debug" and str(s.get("state", "")).strip().upper() in (
@@ -1492,6 +1591,13 @@ class TouchMenu:
             self.draw_info_panel(self.net_status or wifi_manager.mode_summary())
         else:
             self.draw_status_panel(s)
+
+        # Corner LiDAR minimap (main screen only, rail layouts only; other
+        # layouts leave the geometry attrs stale, so gate on both).
+        if self.screen == "main" and getattr(self, "minimap_box", None) is not None:
+            pose = s.get("pose") or ()
+            theta = pose[2] if isinstance(pose, (list, tuple)) and len(pose) >= 3 else 0.0
+            self._draw_minimap(scan_readings, theta)
 
         # Masked password field (stars + blinking cursor block)
         if self.screen == "password":

@@ -18,6 +18,7 @@ from unittest import mock
 
 import touch_fb as t
 import wifi_manager
+from nav_core import LidarScan
 from tour_gui import SimHardware, TourNavigator, load_config
 
 
@@ -1148,6 +1149,66 @@ class MinimapLayoutTests(MenuTestCase):
         pad = max(8, fb.width // 64)
         go_x1 = [b[0] for b in menu.buttons if b[4].startswith("go:")]
         self.assertEqual(min(go_x1), pad)                  # full-width as before
+
+
+class FillRecordingFB(RecordingFB):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.fills = []
+    def fill(self, x1, y1, x2, y2, color):
+        self.fills.append((x1, y1, x2, y2, tuple(color)))
+        return super().fill(x1, y1, x2, y2, color)
+
+class _StubLidar:
+    def __init__(self, readings): self._readings = readings
+    def latest_scan(self): return LidarScan(list(self._readings))
+
+class MinimapTests(MenuTestCase):
+    def _menu_with_scan(self, readings):
+        menu, nav, fb = self.make_menu()
+        # swap RecordingFB for FillRecordingFB keeping same size:
+        fb2 = FillRecordingFB(fb.width, fb.height)
+        menu.fb = fb2
+        nav.lidar = _StubLidar(readings)
+        menu.draw()
+        return menu, fb2
+
+    def _point_fills(self, fb2, menu):
+        x1,y1,x2,y2 = menu.minimap_box
+        return [f for f in fb2.fills if f[2]-f[0] == 3 and f[3]-f[1] == 3
+                and x1 <= f[0] < x2 and y1 <= f[1] < y2]
+
+    def test_projection_directions(self):
+        pts = [(0.0, 2.0, True), (math.pi/2, 2.0, True), (math.pi, 2.0, True)]
+        menu, fb2 = self._menu_with_scan(pts)
+        cx, cy = menu.minimap_center
+        fills = self._point_fills(fb2, menu)
+        centers = [((f[0]+f[2])//2, (f[1]+f[3])//2) for f in fills]
+        self.assertTrue(any(x == cx and y < cy for x, y in centers), centers)  # ahead = up
+        self.assertTrue(any(y == cy and x < cx for x, y in centers), centers)  # left = left
+        self.assertTrue(any(x == cx and y > cy for x, y in centers), centers)  # behind = down
+
+    def test_range_cap_and_clip(self):
+        many = [(i * 0.01, 1.0, True) for i in range(400)]  # dense fan
+        menu, fb2 = self._menu_with_scan(many)
+        self.assertLessEqual(len(self._point_fills(fb2, menu)), 200)
+        menu, fb2 = self._menu_with_scan([(0.0, 99.0, True), (1.0, 4.99, True)])
+        fills = self._point_fills(fb2, menu)
+        self.assertEqual(len(fills), 1)  # beyond-range point absent
+
+    def test_empty_scan_no_lidar_label(self):
+        menu, fb2 = self._menu_with_scan([])
+        texts = [g[2] for g in fb2.glyphs] + [r[2] for r in fb2.raws]
+        self.assertTrue(any("NO LIDAR" in t for t in texts), texts)
+        self.assertEqual(self._point_fills(fb2, menu), [])
+
+    def test_not_drawn_off_main(self):
+        menu, fb2 = self._menu_with_scan([(0.0, 2.0, True)])
+        fb2.fills.clear()
+        menu.screen = "network"
+        menu._layout()
+        menu.draw()
+        self.assertEqual(self._point_fills(fb2, menu), [])
 
 
 if __name__ == "__main__":

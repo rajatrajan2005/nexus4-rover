@@ -1,0 +1,739 @@
+"""Autonomous navigation core for the NEXUS-4 college tour-guide rover.
+
+Pure-Python, stdlib-only module intended to be importable by both the Pi GUI
+and the headless simulator. It provides:
+
+- Pose / LidarScan data structures
+- OccupancyGrid with LiDAR scan integration and obstacle inflation
+- A* path planner on the grid
+- PurePursuit differential-drive controller
+- Navigator facade combining mapping, planning, and control
+
+Coordinate frame:
+    x: east/right (meters)
+    y: north/up (meters)
+    theta: heading in radians, 0 = +x, CCW positive
+
+Wheel command convention:
+    left/right in [-255, 255], positive = forward, negative = reverse.
+"""
+
+from __future__ import annotations
+
+import heapq
+import json
+import math
+from dataclasses import dataclass, field
+from typing import Iterable, List, Optional, Sequence, Tuple
+
+
+Point = Tuple[float, float]
+GridCell = Tuple[int, int]
+
+# Placeholder demo destinations matching tour_map.json (see its calibration_note).
+DEMO_MAP: dict[str, dict] = {
+    "1": {"name": "Library", "x": 2.5, "y": 9.5},
+    "2": {"name": "Reception", "x": 4.5, "y": 3.5},
+    "3": {"name": "Management Office", "x": 13.5, "y": 9.5},
+    "4": {"name": "Exit Door", "x": 14.5, "y": 1.5},
+}
+
+
+def clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+def normalize_angle(angle: float) -> float:
+    """Wrap angle to [-pi, pi]."""
+    while angle > math.pi:
+        angle -= 2.0 * math.pi
+    while angle < -math.pi:
+        angle += 2.0 * math.pi
+    return angle
+
+
+@dataclass
+class Pose:
+    x: float
+    y: float
+    theta: float = 0.0
+
+    def copy(self) -> "Pose":
+        return Pose(self.x, self.y, self.theta)
+
+
+@dataclass
+class LidarScan:
+    """A 2D LiDAR scan as a list of (angle_rad, distance_m, valid).
+
+    angle_rad is relative to the robot heading (0 = straight ahead, CCW positive).
+    valid=False means no return / out of range; distance should be ignored.
+    """
+
+    readings: List[Tuple[float, float, bool]] = field(default_factory=list)
+
+    @classmethod
+    def from_points(cls, points: Iterable[Tuple[float, float, bool]]) -> "LidarScan":
+        return cls(list(points))
+
+
+class OccupancyGrid:
+    """Simple 2D occupancy grid.
+
+    Cell values:
+        0   = unknown/free (traversable by default unless marked blocked)
+        1   = free (explicitly observed)
+        -1  = occupied
+
+    For planning we treat only occupied (-1) as blocked; unknown is traversable
+    but can be made conservative by marking obstacles from known map data.
+    """
+
+    FREE = 1
+    UNKNOWN = 0
+    OCCUPIED = -1
+
+    def __init__(self, width_m: float, height_m: float, resolution_m: float = 0.1):
+        if width_m <= 0 or height_m <= 0 or resolution_m <= 0:
+            raise ValueError("width, height, and resolution must be positive")
+        self.width_m = float(width_m)
+        self.height_m = float(height_m)
+        self.resolution = float(resolution_m)
+        self.cols = int(math.ceil(self.width_m / self.resolution))
+        self.rows = int(math.ceil(self.height_m / self.resolution))
+        self._cells = [[self.UNKNOWN for _ in range(self.cols)] for _ in range(self.rows)]
+        self._blocked = [[False for _ in range(self.cols)] for _ in range(self.rows)]
+
+    def in_bounds(self, cx: int, cy: int) -> bool:
+        return 0 <= cx < self.cols and 0 <= cy < self.rows
+
+    def world_to_cell(self, x: float, y: float) -> GridCell:
+        cx = int(math.floor(x / self.resolution))
+        cy = int(math.floor(y / self.resolution))
+        return cx, cy
+
+    def cell_to_world(self, cx: int, cy: int) -> Point:
+        x = (cx + 0.5) * self.resolution
+        y = (cy + 0.5) * self.resolution
+        return x, y
+
+    def get(self, cx: int, cy: int) -> int:
+        if not self.in_bounds(cx, cy):
+            return self.OCCUPIED
+        return self._cells[cy][cx]
+
+    def set(self, cx: int, cy: int, value: int) -> None:
+        if not self.in_bounds(cx, cy):
+            return
+        self._cells[cy][cx] = value
+        self._blocked[cy][cx] = value == self.OCCUPIED
+
+    def mark_obstacle(self, x: float, y: float) -> None:
+        cx, cy = self.world_to_cell(x, y)
+        self.set(cx, cy, self.OCCUPIED)
+
+    def mark_free(self, x: float, y: float) -> None:
+        """Mark the cell containing (x,y) explicitly free."""
+        cx, cy = self.world_to_cell(x, y)
+        if self.in_bounds(cx, cy):
+            self.set(cx, cy, self.FREE)
+
+    def mark_obstacle_cell(self, cx: int, cy: int) -> None:
+        self.set(cx, cy, self.OCCUPIED)
+
+    def mark_free_cell(self, cx: int, cy: int) -> None:
+        """Raytraced free-space update: never erase an observed obstacle."""
+        if not self.in_bounds(cx, cy):
+            return
+        if self._cells[cy][cx] != self.OCCUPIED:
+            self._cells[cy][cx] = self.FREE
+            self._blocked[cy][cx] = False
+
+    def is_blocked(self, x: float, y: float) -> bool:
+        cx, cy = self.world_to_cell(x, y)
+        if not self.in_bounds(cx, cy):
+            return True
+        return self._blocked[cy][cx]
+
+    def is_blocked_cell(self, cx: int, cy: int) -> bool:
+        if not self.in_bounds(cx, cy):
+            return True
+        return self._blocked[cy][cx]
+
+    def add_rect_obstacle(self, x1: float, y1: float, x2: float, y2: float) -> None:
+        """Mark an axis-aligned rectangle [x1,x2]x[y1,y2] as occupied."""
+        lo_x, hi_x = sorted((x1, x2))
+        lo_y, hi_y = sorted((y1, y2))
+        c0x, c0y = self.world_to_cell(lo_x, lo_y)
+        c1x, c1y = self.world_to_cell(hi_x, hi_y)
+        for cy in range(c0y, c1y + 1):
+            for cx in range(c0x, c1x + 1):
+                if self.in_bounds(cx, cy):
+                    self.set(cx, cy, self.OCCUPIED)
+
+    def inflate(self, radius_m: float) -> None:
+        """Inflate occupied cells by radius_m (Minkowski sum approximation)."""
+        if radius_m <= 0:
+            return
+        r_cells = int(math.ceil(radius_m / self.resolution))
+        occupied = [
+            (cx, cy)
+            for cy in range(self.rows)
+            for cx in range(self.cols)
+            if self._cells[cy][cx] == self.OCCUPIED
+        ]
+        for cx, cy in occupied:
+            for dy in range(-r_cells, r_cells + 1):
+                for dx in range(-r_cells, r_cells + 1):
+                    nx, ny = cx + dx, cy + dy
+                    if not self.in_bounds(nx, ny):
+                        continue
+                    if dx * dx + dy * dy <= r_cells * r_cells:
+                        self._blocked[ny][nx] = True
+                        # Keep original occupancy value as OCCUPIED only for source cells;
+                        # inflated cells are blocked for planning but retain map value unless needed.
+                        # We mark inflated cells as OCCUPIED to make planning conservative.
+                        self._cells[ny][nx] = self.OCCUPIED
+
+    def _bresenham(self, x0: int, y0: int, x1: int, y1: int):
+        """Yield grid cells on a line from (x0,y0) to (x1,y1), inclusive."""
+        dx = abs(x1 - x0)
+        dy = abs(y1 - y0)
+        x, y = x0, y0
+        sx = 1 if x0 < x1 else -1
+        sy = 1 if y0 < y1 else -1
+        err = dx - dy
+        while True:
+            yield x, y
+            if x == x1 and y == y1:
+                break
+            e2 = 2 * err
+            if e2 > -dy:
+                err -= dy
+                x += sx
+            if e2 < dx:
+                err += dx
+                y += sy
+
+    def from_scan(self, pose: Pose, scan: LidarScan, max_range: float = 8.0) -> None:
+        """Integrate a LiDAR scan into the grid.
+
+        For each valid hit, marks the endpoint as occupied and raytraces free
+        space from the robot cell to the hit cell. For invalid/too-far readings,
+        no obstacle is marked (conservative: we don't claim free beyond max_range
+        unless explicitly ranged).
+        """
+        robot_cx, robot_cy = self.world_to_cell(pose.x, pose.y)
+        for angle_rel, dist, valid in scan.readings:
+            if not valid or dist is None:
+                continue
+            if dist <= 0.05:
+                continue
+            dist = min(float(dist), float(max_range))
+            angle = pose.theta + float(angle_rel)
+            hit_x = pose.x + dist * math.cos(angle)
+            hit_y = pose.y + dist * math.sin(angle)
+            hit_cx, hit_cy = self.world_to_cell(hit_x, hit_y)
+
+            # Raytrace free cells up to but not including the hit cell.
+            cells = list(self._bresenham(robot_cx, robot_cy, hit_cx, hit_cy))
+            for cx, cy in cells[:-1]:
+                self.mark_free_cell(cx, cy)
+            # Mark hit as occupied if it was an in-range return.
+            if 0.05 < dist < max_range and self.in_bounds(hit_cx, hit_cy):
+                self.mark_obstacle_cell(hit_cx, hit_cy)
+            elif cells:
+                # Max-range reading: mark endpoint as free (no obstacle observed).
+                last_cx, last_cy = cells[-1]
+                self.mark_free_cell(last_cx, last_cy)
+
+    def nearest_blocked_distance(self, x: float, y: float, search_radius_m: float = 1.5) -> float:
+        """Approximate distance from (x,y) to nearest blocked cell center."""
+        cx, cy = self.world_to_cell(x, y)
+        r = int(math.ceil(search_radius_m / self.resolution))
+        best = search_radius_m + 1.0
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                nx, ny = cx + dx, cy + dy
+                if not self.in_bounds(nx, ny):
+                    # Treat out-of-bounds as blocked.
+                    wx, wy = self.cell_to_world(nx, ny)
+                    d = math.hypot(wx - x, wy - y)
+                    if d < best:
+                        best = d
+                    continue
+                if self._blocked[ny][nx]:
+                    wx, wy = self.cell_to_world(nx, ny)
+                    d = math.hypot(wx - x, wy - y)
+                    if d < best:
+                        best = d
+        return best
+
+
+def astar(grid: OccupancyGrid, start: Point, goal: Point) -> List[Point]:
+    """A* path planner on an OccupancyGrid.
+
+    Returns a list of world-coordinate waypoints from start to goal (inclusive
+    of goal when reachable). Returns an empty list when no path exists.
+
+    Features:
+    - 8-connected moves
+    - diagonal corner-cut prevention
+    - Euclidean heuristic
+    - small clearance penalty near obstacles to prefer safer paths
+    """
+    start_cell = grid.world_to_cell(start[0], start[1])
+    goal_cell = grid.world_to_cell(goal[0], goal[1])
+
+    if not grid.in_bounds(*start_cell) or not grid.in_bounds(*goal_cell):
+        return []
+    if grid.is_blocked_cell(*goal_cell):
+        # Try to find a nearby free goal cell.
+        alt = _nearest_free_cell(grid, goal_cell, max_radius_cells=8)
+        if alt is None:
+            return []
+        goal_cell = alt
+    if grid.is_blocked_cell(*start_cell):
+        alt = _nearest_free_cell(grid, start_cell, max_radius_cells=8)
+        if alt is None:
+            return []
+        start_cell = alt
+
+    def heuristic(a: GridCell, b: GridCell) -> float:
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+
+    # 8-connected neighbors: (dx, dy, cost)
+    neighbors = [
+        (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+        (1, 1, math.sqrt(2.0)), (1, -1, math.sqrt(2.0)),
+        (-1, 1, math.sqrt(2.0)), (-1, -1, math.sqrt(2.0)),
+    ]
+
+    open_heap: List[Tuple[float, float, GridCell]] = []
+    heapq.heappush(open_heap, (heuristic(start_cell, goal_cell), 0.0, start_cell))
+    came_from: dict[GridCell, Optional[GridCell]] = {start_cell: None}
+    g_score: dict[GridCell, float] = {start_cell: 0.0}
+    closed: set[GridCell] = set()
+
+    while open_heap:
+        _, g_current, current = heapq.heappop(open_heap)
+        if current in closed:
+            continue
+        if g_current > g_score.get(current, float("inf")) + 1e-9:
+            continue
+        if current == goal_cell:
+            path = _reconstruct_path(grid, came_from, current)
+            # Use exact start/goal coordinates when they lie in their grid cells
+            # so the controller terminates at the true destination, not a cell center.
+            if path and grid.world_to_cell(*path[0]) == start_cell:
+                path[0] = (float(start[0]), float(start[1]))
+            if path and grid.world_to_cell(goal[0], goal[1]) == goal_cell:
+                path[-1] = (float(goal[0]), float(goal[1]))
+            return path
+        closed.add(current)
+
+        cx, cy = current
+        for dx, dy, move_cost in neighbors:
+            nx, ny = cx + dx, cy + dy
+            nxt = (nx, ny)
+            if not grid.in_bounds(nx, ny) or grid.is_blocked_cell(nx, ny):
+                continue
+            # Prevent diagonal corner cutting.
+            if dx != 0 and dy != 0:
+                if grid.is_blocked_cell(cx + dx, cy) or grid.is_blocked_cell(cx, cy + dy):
+                    continue
+
+            # Clearance penalty: prefer cells farther from obstacles.
+            clearance_penalty = 0.0
+            # Check 4-neighborhood for nearby obstacles (cheap local check).
+            near_wall = 0
+            for ax, ay in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                bx, by = nx + ax, ny + ay
+                if not grid.in_bounds(bx, by) or grid.is_blocked_cell(bx, by):
+                    near_wall += 1
+            if near_wall > 0:
+                clearance_penalty = 0.15 * near_wall
+
+            tentative_g = g_current + move_cost + clearance_penalty
+            if tentative_g < g_score.get(nxt, float("inf")):
+                came_from[nxt] = current
+                g_score[nxt] = tentative_g
+                f = tentative_g + heuristic(nxt, goal_cell)
+                heapq.heappush(open_heap, (f, tentative_g, nxt))
+
+    return []
+
+
+def _nearest_free_cell(grid: OccupancyGrid, cell: GridCell, max_radius_cells: int = 6) -> Optional[GridCell]:
+    cx, cy = cell
+    if grid.in_bounds(cx, cy) and not grid.is_blocked_cell(cx, cy):
+        return cell
+    for r in range(1, max_radius_cells + 1):
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                if max(abs(dx), abs(dy)) != r:
+                    continue
+                nx, ny = cx + dx, cy + dy
+                if grid.in_bounds(nx, ny) and not grid.is_blocked_cell(nx, ny):
+                    return (nx, ny)
+    return None
+
+
+def _reconstruct_path(grid: OccupancyGrid, came_from: dict[GridCell, Optional[GridCell]], current: GridCell) -> List[Point]:
+    cells: List[GridCell] = []
+    while current is not None:
+        cells.append(current)
+        current = came_from.get(current)
+    cells.reverse()
+    # Convert to world points and simplify collinear segments.
+    world = [grid.cell_to_world(cx, cy) for cx, cy in cells]
+    if not world:
+        return []
+    simplified: List[Point] = [world[0]]
+    for i in range(1, len(world) - 1):
+        px, py = simplified[-1]
+        cx, cy = world[i]
+        nx, ny = world[i + 1]
+        # Keep point if direction changes.
+        v1 = (cx - px, cy - py)
+        v2 = (nx - cx, ny - cy)
+        cross = v1[0] * v2[1] - v1[1] * v2[0]
+        if abs(cross) > 1e-6:
+            simplified.append(world[i])
+    simplified.append(world[-1])
+    return simplified
+
+
+class PurePursuit:
+    """Pure pursuit controller for a differential-drive robot.
+
+    Produces left/right wheel PWM commands in [-max_pwm, max_pwm].
+    """
+
+    def __init__(
+        self,
+        wheel_base_m: float = 0.42,
+        wheel_diameter_m: float = 0.125,
+        max_pwm: int = 255,
+        max_linear_speed_mps: float = 0.6,
+        cruise_speed_mps: float = 0.35,
+        slow_speed_mps: float = 0.15,
+        lookahead_m: float = 0.6,
+        goal_tolerance_m: float = 0.35,
+        heading_slowdown_rad: float = 0.8,
+        obstacle_stop_distance_m: float = 0.45,
+        obstacle_slow_distance_m: float = 0.9,
+    ):
+        self.wheel_base_m = wheel_base_m
+        self.wheel_diameter_m = wheel_diameter_m
+        self.max_pwm = max_pwm
+        self.max_linear_speed_mps = max_linear_speed_mps
+        self.cruise_speed_mps = cruise_speed_mps
+        self.slow_speed_mps = slow_speed_mps
+        self.lookahead_m = lookahead_m
+        self.goal_tolerance_m = goal_tolerance_m
+        self.heading_slowdown_rad = heading_slowdown_rad
+        self.obstacle_stop_distance_m = obstacle_stop_distance_m
+        self.obstacle_slow_distance_m = obstacle_slow_distance_m
+
+    def wheel_rpm(self, linear_mps: float) -> float:
+        """Wheel rotational speed (rpm) for a desired linear wheel speed."""
+        circumference = math.pi * self.wheel_diameter_m
+        return (linear_mps / circumference) * 60.0 if circumference > 0 else 0.0
+
+    def _speed_to_pwm(self, linear_mps: float) -> int:
+        # Linear mapping: max_linear_speed_mps -> max_pwm. This is a calibration
+        # placeholder; real robots should map PWM to measured wheel speed
+        # (see wheel_rpm() for the wheel-diameter relationship).
+        if self.max_linear_speed_mps <= 0:
+            return 0
+        scaled = (linear_mps / self.max_linear_speed_mps) * self.max_pwm
+        return int(clamp(round(scaled), -self.max_pwm, self.max_pwm))
+
+    def _find_lookahead_point(self, pose: Pose, path: Sequence[Point]) -> Optional[Point]:
+        if not path:
+            return None
+        # Find closest segment point index by proximity, then look ahead from there.
+        closest_idx = 0
+        closest_dist = float("inf")
+        for i, (px, py) in enumerate(path):
+            d = math.hypot(px - pose.x, py - pose.y)
+            if d < closest_dist:
+                closest_dist = d
+                closest_idx = i
+
+        # Prefer a point at least lookahead distance away along the remaining path.
+        for i in range(closest_idx, len(path)):
+            px, py = path[i]
+            if math.hypot(px - pose.x, py - pose.y) >= self.lookahead_m:
+                return (px, py)
+        return path[-1]
+
+    def _obstacle_ahead_distance(self, pose: Pose, scan: Optional[LidarScan], front_arc_rad: float = 0.45) -> float:
+        """Return minimum valid obstacle distance in a forward arc, or inf."""
+        if scan is None or not scan.readings:
+            return float("inf")
+        min_dist = float("inf")
+        for angle_rel, dist, valid in scan.readings:
+            if not valid or dist is None:
+                continue
+            if abs(normalize_angle(angle_rel)) <= front_arc_rad and dist > 0.05:
+                if dist < min_dist:
+                    min_dist = dist
+        return min_dist
+
+    def compute(
+        self,
+        pose: Pose,
+        path: Sequence[Point],
+        scan: Optional[LidarScan] = None,
+    ) -> Tuple[int, int, str]:
+        """Compute (left_pwm, right_pwm, status)."""
+        if not path:
+            return 0, 0, "no_path"
+
+        goal = path[-1]
+        goal_dist = math.hypot(goal[0] - pose.x, goal[1] - pose.y)
+        if goal_dist <= self.goal_tolerance_m:
+            return 0, 0, "arrived"
+
+        target = self._find_lookahead_point(pose, path)
+        if target is None:
+            return 0, 0, "no_path"
+
+        dx = target[0] - pose.x
+        dy = target[1] - pose.y
+        target_dist = math.hypot(dx, dy)
+        if target_dist < 1e-6:
+            return 0, 0, "arrived"
+
+        angle_to_target = math.atan2(dy, dx)
+        heading_error = normalize_angle(angle_to_target - pose.theta)
+
+        # Base speed: slow down for large heading error or when near goal.
+        speed = self.cruise_speed_mps
+        if abs(heading_error) > self.heading_slowdown_rad:
+            speed = self.slow_speed_mps
+        if goal_dist < max(self.goal_tolerance_m * 2.0, 0.8):
+            speed = min(speed, self.slow_speed_mps)
+
+        # Obstacle slowdown/stop.
+        front_dist = self._obstacle_ahead_distance(pose, scan)
+        if front_dist <= self.obstacle_stop_distance_m:
+            # Obstacle directly ahead: stop and let caller replan/wait.
+            return 0, 0, "blocked"
+        if front_dist < self.obstacle_slow_distance_m:
+            # Scale speed linearly between stop and slow distances.
+            span = max(self.obstacle_slow_distance_m - self.obstacle_stop_distance_m, 1e-6)
+            scale = clamp((front_dist - self.obstacle_stop_distance_m) / span, 0.0, 1.0)
+            speed = min(speed, self.slow_speed_mps + scale * (self.cruise_speed_mps - self.slow_speed_mps))
+
+        # Pure pursuit curvature: kappa = 2*sin(alpha)/L_d
+        lookahead = max(self.lookahead_m, target_dist, 0.2)
+        curvature = 2.0 * math.sin(heading_error) / lookahead
+
+        # Differential drive: v_l = v*(1 - kappa*L/2), v_r = v*(1 + kappa*L/2)
+        half_base = self.wheel_base_m / 2.0
+        v_left = speed * (1.0 - curvature * half_base)
+        v_right = speed * (1.0 + curvature * half_base)
+
+        # Normalize to max speed while preserving turning ratio.
+        max_v = max(abs(v_left), abs(v_right), 1e-6)
+        if max_v > self.max_linear_speed_mps:
+            scale = self.max_linear_speed_mps / max_v
+            v_left *= scale
+            v_right *= scale
+
+        left_pwm = self._speed_to_pwm(v_left)
+        right_pwm = self._speed_to_pwm(v_right)
+
+        # Ensure minimum movement when not arrived/blocked (avoid deadband stall).
+        min_pwm = 45
+        if speed > 0.05 and abs(left_pwm) < min_pwm and abs(right_pwm) < min_pwm:
+            # Preserve sign/ratio with a small boost.
+            if abs(left_pwm) >= abs(right_pwm):
+                boost = min_pwm / max(abs(left_pwm), 1)
+            else:
+                boost = min_pwm / max(abs(right_pwm), 1)
+            left_pwm = int(clamp(round(left_pwm * boost), -self.max_pwm, self.max_pwm))
+            right_pwm = int(clamp(round(right_pwm * boost), -self.max_pwm, self.max_pwm))
+
+        return left_pwm, right_pwm, "tracking"
+
+
+class Navigator:
+    """High-level navigation facade.
+
+    Combines OccupancyGrid + A* + PurePursuit. Typical usage:
+
+        nav = Navigator.from_config_file("tour_map.json")
+        nav.set_scan(pose, scan)                    # update map from LiDAR
+        nav.plan_to(goal_x, goal_y, start_pose=pose) # compute path
+        left, right, status = nav.step(pose, scan)   # control output
+    """
+
+    def __init__(self, config: dict):
+        self.config = config
+        robot = config.get("robot", {})
+        grid_cfg = config.get("grid", {})
+        nav_cfg = config.get("navigation", {})
+
+        self.inflation_m = float(grid_cfg.get("inflation_m", 0.35))
+        self.max_range_m = float(nav_cfg.get("max_range_m", grid_cfg.get("lidar_max_range_m", 8.0)))
+
+        self.controller = PurePursuit(
+            wheel_base_m=float(robot.get("wheel_base_m", 0.42)),
+            wheel_diameter_m=float(robot.get("wheel_diameter_m", 0.125)),
+            max_pwm=int(robot.get("max_wheel_speed", 255)),
+            max_linear_speed_mps=float(robot.get("max_linear_speed_mps", 0.6)),
+            cruise_speed_mps=float(robot.get("cruise_speed_mps", 0.35)),
+            slow_speed_mps=float(robot.get("slow_speed_mps", 0.15)),
+            lookahead_m=float(nav_cfg.get("lookahead_m", 0.6)),
+            goal_tolerance_m=float(nav_cfg.get("goal_tolerance_m", 0.35)),
+            heading_slowdown_rad=float(nav_cfg.get("heading_slowdown_rad", 0.8)),
+            obstacle_stop_distance_m=float(nav_cfg.get("obstacle_stop_distance_m", 0.45)),
+            obstacle_slow_distance_m=float(nav_cfg.get("obstacle_slow_distance_m", 0.9)),
+        )
+
+        # Static map: known obstacles, inflated once for safety clearance.
+        self.base_grid = OccupancyGrid(
+            width_m=float(grid_cfg.get("width_m", 16.0)),
+            height_m=float(grid_cfg.get("height_m", 12.0)),
+            resolution_m=float(grid_cfg.get("resolution_m", 0.1)),
+        )
+        for obs in config.get("known_obstacles", []):
+            self.base_grid.add_rect_obstacle(
+                float(obs["x1"]), float(obs["y1"]), float(obs["x2"]), float(obs["y2"])
+            )
+        self.base_grid.inflate(self.inflation_m)
+
+        self.grid = self._fresh_grid()
+        self.path: List[Point] = []
+        self.goal: Optional[Point] = None
+        self.last_pose: Optional[Pose] = None
+
+    @classmethod
+    def from_config_file(cls, path: str) -> "Navigator":
+        with open(path, "r", encoding="utf-8") as f:
+            return cls(json.load(f))
+
+    @classmethod
+    def from_config_dict(cls, config: dict) -> "Navigator":
+        return cls(config)
+
+    def _fresh_grid(self) -> OccupancyGrid:
+        """Fresh copy of the static grid so scan hits never permanently seal corridors."""
+        b = self.base_grid
+        g = OccupancyGrid(b.width_m, b.height_m, b.resolution)
+        g._cells = [row[:] for row in b._cells]
+        g._blocked = [row[:] for row in b._blocked]
+        return g
+
+    def set_scan(self, pose: Pose, scan: LidarScan) -> None:
+        """Rebuild working grid from static map, integrate scan, and inflate hits.
+
+        Starting from a fresh copy of the already-inflated static grid guarantees
+        scan hits never permanently seal corridors. Since from_scan() never erases
+        OCCUPIED cells, inflating only the newly occupied scan hits is equivalent
+        to calling inflate() on the entire grid, but much faster.
+        """
+        self.last_pose = pose.copy()
+        self.grid = self._fresh_grid()
+        self.grid.from_scan(pose, scan, max_range=self.max_range_m)
+        r_cells = int(math.ceil(self.inflation_m / self.grid.resolution))
+        new_hits = [
+            (cx, cy)
+            for cy in range(self.grid.rows)
+            for cx in range(self.grid.cols)
+            if self.grid._cells[cy][cx] == self.grid.OCCUPIED
+            and not self.base_grid._blocked[cy][cx]
+        ]
+        for cx, cy in new_hits:
+            for dy in range(-r_cells, r_cells + 1):
+                for dx in range(-r_cells, r_cells + 1):
+                    nx, ny = cx + dx, cy + dy
+                    if not self.grid.in_bounds(nx, ny):
+                        continue
+                    if dx * dx + dy * dy <= r_cells * r_cells:
+                        self.grid._blocked[ny][nx] = True
+                        self.grid._cells[ny][nx] = self.grid.OCCUPIED
+
+    def plan_to(self, goal_x: float, goal_y: float, start_pose: Optional[Pose] = None) -> List[Point]:
+        """Set goal and compute an A* path from start_pose (or last observed pose)."""
+        self.goal = (float(goal_x), float(goal_y))
+        start_pose = start_pose or self.last_pose
+        if start_pose is None:
+            raise ValueError("start_pose is required before plan_to(); call set_scan() or step() first")
+        self.path = astar(self.grid, (start_pose.x, start_pose.y), self.goal)
+        return list(self.path)
+
+    def reached_goal(self, pose: Pose, tol: Optional[float] = None) -> bool:
+        if self.goal is None:
+            return False
+        tol = self.controller.goal_tolerance_m if tol is None else tol
+        return math.hypot(self.goal[0] - pose.x, self.goal[1] - pose.y) <= tol
+
+    def step(self, pose: Pose, scan: Optional[LidarScan] = None) -> Tuple[int, int, str]:
+        """Closed-loop control tick: refresh map, replan from current pose, compute command.
+
+        Returns (left_pwm, right_pwm, status) with status in
+        {'tracking', 'arrived', 'blocked', 'no_path', 'replanning'}.
+        """
+        if scan is not None:
+            self.set_scan(pose, scan)
+        else:
+            self.last_pose = pose.copy()
+
+        if self.goal is None:
+            return 0, 0, "no_path"
+        if self.reached_goal(pose):
+            self.path = []
+            return 0, 0, "arrived"
+
+        prev_path = self.path
+        self.path = astar(self.grid, (pose.x, pose.y), self.goal)
+        if not self.path:
+            self.path = prev_path
+            return 0, 0, "no_path"
+
+        left, right, status = self.controller.compute(pose, self.path, scan=scan)
+        if status == "tracking" and self.path != prev_path:
+            status = "replanning"
+        return left, right, status
+
+    def get_path(self) -> List[Point]:
+        return list(self.path)
+
+
+def _point_to_segment_distance(p: Point, a: Point, b: Point) -> float:
+    ax, ay = a
+    bx, by = b
+    px, py = p
+    abx = bx - ax
+    aby = by - ay
+    ab2 = abx * abx + aby * aby
+    if ab2 <= 1e-9:
+        return math.hypot(px - ax, py - ay)
+    t = clamp(((px - ax) * abx + (py - ay) * aby) / ab2, 0.0, 1.0)
+    cx = ax + t * abx
+    cy = ay + t * aby
+    return math.hypot(px - cx, py - cy)
+
+
+def load_tour_config(path: str) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+__all__ = [
+    "Pose",
+    "LidarScan",
+    "OccupancyGrid",
+    "PurePursuit",
+    "Navigator",
+    "astar",
+    "DEMO_MAP",
+    "load_tour_config",
+    "normalize_angle",
+    "clamp",
+]

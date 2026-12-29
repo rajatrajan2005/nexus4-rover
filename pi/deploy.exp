@@ -1,0 +1,29 @@
+#!/usr/bin/expect -f
+# Deploy the NEXUS-4 Pi software to nexuspi (from macOS).
+# Usage:  ./deploy.exp [192.168.50.1 | 192.168.239.62]
+set timeout 120
+set host [lrange $argv 0 end]
+if {$host eq ""} { set host "192.168.50.1" }
+set src [file dirname [file normalize [info script]]]
+set proj [file dirname $src]
+if {[info exists env(NEXUS4_PI_PASSWORD)]} {
+    set pass $env(NEXUS4_PI_PASSWORD)
+} else {
+    puts -nonewline "Pi password: "
+    flush stdout
+    gets stdin pass
+}
+
+spawn ssh -o StrictHostKeyChecking=no nexuspi@$host "mkdir -p ~/nexus4"
+expect {
+    -re "(?i)password:" { send "$pass\r"; exp_continue }
+    -re "yes/no" { send "yes\r"; exp_continue }
+    eof
+}
+spawn scp -r -o StrictHostKeyChecking=no "$src/." "nexuspi@$host:~/nexus4/pi/"
+expect {
+    -re "(?i)password:" { send "$pass\r"; exp_continue }
+    -re "yes/no" { send "yes\r"; exp_continue }
+    eof
+}
+puts "Deployed to nexuspi@$host:~/nexus4/pi"

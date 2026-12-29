@@ -1,0 +1,51 @@
+{
+  "robot": {
+    "wheel_base_m": 0.42,
+    "wheel_diameter_m": 0.125,
+    "max_wheel_speed": 255,
+    "max_linear_speed_mps": 0.6,
+    "cruise_speed_mps": 0.35,
+    "slow_speed_mps": 0.15
+  },
+  "grid": {
+    "width_m": 16.0,
+    "height_m": 12.0,
+    "resolution_m": 0.1,
+    "inflation_m": 0.35
+  },
+  "navigation": {
+    "lookahead_m": 0.6,
+    "goal_tolerance_m": 0.35,
+    "heading_slowdown_rad": 0.8,
+    "obstacle_stop_distance_m": 0.45,
+    "obstacle_slow_distance_m": 0.9,
+    "control_hz": 20
+  },
+  "start_pose": {
+    "x": 1.2,
+    "y": 1.2,
+    "theta": 0.0
+  },
+  "destinations": {
+    "1": { "name": "Library", "x": 2.5, "y": 9.5 },
+    "2": { "name": "Reception", "x": 4.5, "y": 3.5 },
+    "3": { "name": "Management Office", "x": 13.5, "y": 9.5 },
+    "4": { "name": "Exit Door", "x": 14.5, "y": 1.5 }
+  },
+  "known_obstacles": [
+    { "name": "wall_bottom", "x1": 0.0, "y1": 0.0, "x2": 16.0, "y2": 0.2 },
+    { "name": "wall_top", "x1": 0.0, "y1": 11.8, "x2": 16.0, "y2": 12.0 },
+    { "name": "wall_left", "x1": 0.0, "y1": 0.0, "x2": 0.2, "y2": 12.0 },
+    { "name": "wall_right", "x1": 15.8, "y1": 0.0, "x2": 16.0, "y2": 12.0 },
+
+    { "name": "corridor_divider_left", "x1": 0.2, "y1": 5.8, "x2": 6.5, "y2": 6.0 },
+    { "name": "corridor_divider_right", "x1": 8.8, "y1": 5.8, "x2": 12.8, "y2": 6.0 },
+
+    { "name": "reception_desk", "x1": 2.0, "y1": 2.0, "x2": 3.6, "y2": 2.8 },
+    { "name": "office_partition", "x1": 11.8, "y1": 6.0, "x2": 12.0, "y2": 9.2 },
+    { "name": "bench", "x1": 9.8, "y1": 1.0, "x2": 11.4, "y2": 1.5 },
+    { "name": "pillar", "x1": 9.8, "y1": 9.0, "x2": 10.4, "y2": 9.6 },
+    { "name": "library_counter", "x1": 0.2, "y1": 8.0, "x2": 1.6, "y2": 8.5 }
+  ],
+  "calibration_note": "These coordinates are placeholders for a plausible 16m x 12m lobby/corridor layout. Before deploying on the real rover: (1) measure the actual building/area and set grid.width_m/height_m to match; (2) drive the rover to each real destination, record its (x,y) pose from your localization/odometry origin, and replace destinations[*].x/y; (3) measure fixed obstacle/wall rectangles in the same coordinate frame and update known_obstacles; (4) verify robot.wheel_base_m and wheel_diameter_m against the real chassis; (5) tune navigation.lookahead_m, obstacle_stop_distance_m, and grid.inflation_m for safe clearance; (6) re-run simulator.py after edits to confirm paths still PASS."
+}

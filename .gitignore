@@ -1,0 +1,11 @@
+# Firmware binaries embed AP credentials in strings — keep local only
+*.bin
+
+# Generated graphify outputs/caches
+graphify-out/
+
+# Local logs and agent scratch
+*.log
+.superpowers/
+.DS_Store
+__pycache__/

@@ -1,0 +1,16 @@
+[Unit]
+Description=NEXUS-4 direct framebuffer touchscreen menu
+After=local-fs.target
+
+[Service]
+Type=simple
+User=nexuspi
+WorkingDirectory=/home/nexuspi/nexus4/pi
+# Leading '-' keeps the menu running even if console hide fails (e.g. sudoers issue).
+ExecStartPre=-/usr/bin/sudo -n /usr/bin/bash /usr/local/sbin/nexus4-hide-console.sh
+ExecStart=/usr/bin/python3 /home/nexuspi/nexus4/pi/touch_fb.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

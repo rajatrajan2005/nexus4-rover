@@ -12,7 +12,25 @@
 set -euo pipefail
 
 SSID="NEXUS-4-PI"
-PASS="${NEXUS4_AP_PASSWORD:-change-me-ap-password}"
+# Passphrase source, in order: root-owned file installed once on the Pi
+# (/etc/nexus4-ap.pass, mode 0600 — never committed to git), then the
+# $NEXUS4_AP_PASSWORD environment variable. No default: generating an AP
+# with a placeholder passphrase silently breaks the ESP32's WPA handshake
+# (assoc/disassoc loop), so abort instead — script has not touched wlan0
+# yet at this point, so client mode/LAN SSH stay intact.
+AP_PASS_FILE="/etc/nexus4-ap.pass"
+if [[ -r "$AP_PASS_FILE" ]]; then
+  PASS="$(head -n 1 "$AP_PASS_FILE")"
+elif [[ -n "${NEXUS4_AP_PASSWORD:-}" ]]; then
+  PASS="$NEXUS4_AP_PASSWORD"
+else
+  echo "ERROR: no AP passphrase source: $AP_PASS_FILE missing and \$NEXUS4_AP_PASSWORD unset" >&2
+  exit 1
+fi
+if [[ ${#PASS} -lt 8 ]]; then
+  echo "ERROR: AP passphrase too short (<8 chars)" >&2
+  exit 1
+fi
 GATEWAY="192.168.50.1"
 NETMASK="255.255.255.0"
 

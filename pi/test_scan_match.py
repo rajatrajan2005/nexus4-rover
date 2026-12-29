@@ -334,5 +334,14 @@ class TestMaybeScanMatch(unittest.TestCase):
         self.assertIsNone(nav.snapshot()["loc_score"])
 
 
+class TestHarnessSelftest(unittest.TestCase):
+    def test_harness_selftest(self):
+        import subprocess, sys
+        r = subprocess.run([sys.executable, "pi/scanmatch_check.py", "--selftest"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("score", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

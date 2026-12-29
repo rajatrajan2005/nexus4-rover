@@ -143,12 +143,18 @@ class TestMatchPose(unittest.TestCase):
         self.assertNotEqual(grid.get(cx, cy), OccupancyGrid.OCCUPIED)
 
     def test_systematic_rotation_beyond_search_no_correction(self):
-        # Scan generated at true theta+0.24 rad (outside +-0.12 search):
-        # safe failure = no correction, never a wrong snap. (Review Focus #3)
-        # NB: +0.20 at this pose leaves margin 0.058 (passes the 0.05 gate);
-        # +0.24 plateaus (margin 0.000) and must be rejected by the gate.
-        shifted = Pose(3.0, 4.0, 0.5 + 0.24)
-        corrected, info = match_pose(room_grid(), Pose(3.0, 4.0, 0.5), scan_from(shifted))
+        # Controller ruling 2026-12-29 (Task 2 review): at +0.20 rad systematic
+        # rotation the verbatim gates accept a PARTIAL edge correction
+        # (dtheta +0.12, successive 1 Hz matches converge) — pin that accepted
+        # behavior; rejection is pinned at +0.24 where no candidate passes.
+        # (Review Focus #3)
+        shifted20 = Pose(3.0, 4.0, 0.5 + 0.20)
+        corrected, info = match_pose(room_grid(), Pose(3.0, 4.0, 0.5), scan_from(shifted20))
+        self.assertIsNotNone(info)
+        self.assertAlmostEqual(info["dtheta"], 0.12, places=6)
+        self.assertGreater(info["score_after"], info["score_before"])
+        shifted24 = Pose(3.0, 4.0, 0.5 + 0.24)
+        corrected, info = match_pose(room_grid(), Pose(3.0, 4.0, 0.5), scan_from(shifted24))
         self.assertIsNone(info)
 
     def test_diluted_scan_no_correction(self):

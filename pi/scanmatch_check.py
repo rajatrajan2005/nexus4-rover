@@ -34,29 +34,15 @@ if THIS_DIR not in sys.path:
 
 from nav_core import LidarScan, Pose, match_pose, normalize_angle
 from simulator import SimulatorMap
-from tour_gui import build_match_grid, load_config
+from tour_gui import build_match_grid, load_config, parse_scan_match_cfg
 
 
 def _match_kwargs(cfg: dict) -> dict:
-    """match_pose kwargs from navigation.scan_match, mirroring the
-    whitelist in tour_gui.TourNavigator.__init__ (Task 3): max_range
-    resolves scan_match.max_range -> grid.lidar_max_range_m -> 8.0.
+    """match_pose kwargs via tour_gui.parse_scan_match_cfg (shared parser):
+    max_range resolves scan_match.max_range -> grid.lidar_max_range_m -> 8.0.
     """
-    sm = cfg.get("navigation", {}).get("scan_match", {}) or {}
-    if not isinstance(sm, dict):
-        sm = {}
-    return {
-        "max_range": float(
-            sm.get("max_range", cfg.get("grid", {}).get("lidar_max_range_m", 8.0))
-        ),
-        "search_xy_m": float(sm.get("search_xy_m", 0.3)),
-        "search_theta_rad": float(sm.get("search_theta_rad", 0.12)),
-        "xy_step_m": float(sm.get("xy_step_m", 0.1)),
-        "theta_step_rad": float(sm.get("theta_step_rad", 0.04)),
-        "min_hit_frac": float(sm.get("min_hit_frac", 0.35)),
-        "min_improve": float(sm.get("min_improve", 0.10)),
-        "min_margin": float(sm.get("min_margin", 0.05)),
-    }
+    parsed = parse_scan_match_cfg(cfg)
+    return {k: v for k, v in parsed.items() if k not in ("enabled", "period_s")}
 
 
 def _print_result(before: Pose, corrected: Pose, info: dict | None, kwargs: dict) -> None:

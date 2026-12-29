@@ -229,6 +229,146 @@ class TestScanMatchConfig(unittest.TestCase):
         hw = SimHardware(cfg)
         nav = TourNavigator(cfg, hw, hw)
         self.assertEqual(nav._scan_match_cfg["max_range"], 5.5)
+        # Grid-fallback leg: scan_match.max_range absent -> grid value,
+        # distinguished from the 8.0 default.
+        cfg2 = copy.deepcopy(load_config())
+        cfg2.setdefault("navigation", {}).setdefault("scan_match", {}).pop(
+            "max_range", None
+        )
+        cfg2.setdefault("grid", {})["lidar_max_range_m"] = 6.5
+        hw2 = SimHardware(cfg2)
+        nav2 = TourNavigator(cfg2, hw2, hw2)
+        self.assertEqual(nav2._scan_match_cfg["max_range"], 6.5)
+
+    def test_parse_scan_match_cfg_enabled_strictness(self):
+        from tour_gui import parse_scan_match_cfg
+
+        def enabled(value):
+            cfg = {"navigation": {"scan_match": {"enabled": value}}, "grid": {}}
+            return parse_scan_match_cfg(cfg)["enabled"]
+
+        self.assertFalse(enabled("false"))
+        self.assertFalse(enabled("true"))
+        self.assertFalse(enabled("off"))
+        self.assertFalse(enabled(None))
+        self.assertFalse(enabled(False))
+        self.assertFalse(enabled(0))
+        self.assertFalse(enabled(2))
+        self.assertTrue(enabled(True))
+        self.assertTrue(enabled(1))
+
+    def test_parse_scan_match_cfg_rejects_bad_numerics(self):
+        from tour_gui import parse_scan_match_cfg
+
+        def parsed(overrides, grid=None):
+            cfg = {
+                "navigation": {"scan_match": dict(overrides)},
+                "grid": grid or {},
+            }
+            return parse_scan_match_cfg(cfg)
+
+        # null / non-numeric string / numeric string -> spec defaults
+        for bad in (None, "abc", "0.2"):
+            with self.subTest(bad=bad):
+                out = parsed(
+                    {
+                        "period_s": bad,
+                        "xy_step_m": bad,
+                        "theta_step_rad": bad,
+                        "search_xy_m": bad,
+                        "search_theta_rad": bad,
+                        "min_hit_frac": bad,
+                        "min_improve": bad,
+                        "min_margin": bad,
+                        "max_range": bad,
+                    }
+                )
+                self.assertEqual(out["period_s"], 1.0)
+                self.assertEqual(out["xy_step_m"], 0.1)
+                self.assertEqual(out["theta_step_rad"], 0.04)
+                self.assertEqual(out["search_xy_m"], 0.3)
+                self.assertEqual(out["search_theta_rad"], 0.12)
+                self.assertEqual(out["min_hit_frac"], 0.35)
+                self.assertEqual(out["min_improve"], 0.10)
+                self.assertEqual(out["min_margin"], 0.05)
+                self.assertEqual(out["max_range"], 8.0)
+        # bool-for-numeric must not coerce (float(True) == 1.0)
+        out = parsed(
+            {
+                "period_s": False,
+                "xy_step_m": True,
+                "theta_step_rad": True,
+                "max_range": True,
+            }
+        )
+        self.assertEqual(out["period_s"], 1.0)
+        self.assertEqual(out["xy_step_m"], 0.1)
+        self.assertEqual(out["theta_step_rad"], 0.04)
+        self.assertEqual(out["max_range"], 8.0)
+        # non-finite -> spec defaults
+        for bad in (math.nan, math.inf, -math.inf):
+            with self.subTest(bad=bad):
+                out = parsed({"xy_step_m": bad, "period_s": bad, "max_range": bad})
+                self.assertEqual(out["xy_step_m"], 0.1)
+                self.assertEqual(out["period_s"], 1.0)
+                self.assertEqual(out["max_range"], 8.0)
+        # invalid max_range falls through to the grid leg of the precedence
+        out = parsed({"max_range": "abc"}, grid={"lidar_max_range_m": 6.5})
+        self.assertEqual(out["max_range"], 6.5)
+        out = parsed(
+            {"max_range": None}, grid={"lidar_max_range_m": "abc"}
+        )
+        self.assertEqual(out["max_range"], 8.0)
+        # valid int numerics are accepted (coerced to float)
+        out = parsed({"period_s": 2, "xy_step_m": 1})
+        self.assertEqual(out["period_s"], 2.0)
+        self.assertEqual(out["xy_step_m"], 1.0)
+
+    def test_parse_scan_match_cfg_range_validation(self):
+        from tour_gui import parse_scan_match_cfg
+
+        def parsed(overrides):
+            cfg = {"navigation": {"scan_match": dict(overrides)}, "grid": {}}
+            return parse_scan_match_cfg(cfg)
+
+        # steps must be > 0: zero/negative -> default
+        for bad in (0, 0.0, -0.1, -1):
+            with self.subTest(bad=bad):
+                out = parsed({"xy_step_m": bad, "theta_step_rad": bad})
+                self.assertEqual(out["xy_step_m"], 0.1)
+                self.assertEqual(out["theta_step_rad"], 0.04)
+        # search/period must be >= 0: negative -> default, zero is valid
+        out = parsed(
+            {"search_xy_m": -0.1, "search_theta_rad": -0.1, "period_s": -1}
+        )
+        self.assertEqual(out["search_xy_m"], 0.3)
+        self.assertEqual(out["search_theta_rad"], 0.12)
+        self.assertEqual(out["period_s"], 1.0)
+        out = parsed({"search_xy_m": 0, "search_theta_rad": 0.0, "period_s": 0})
+        self.assertEqual(out["search_xy_m"], 0.0)
+        self.assertEqual(out["search_theta_rad"], 0.0)
+        self.assertEqual(out["period_s"], 0.0)
+
+    def test_navigator_bad_config_does_not_raise_when_disabled(self):
+        import copy
+
+        from tour_gui import SimHardware, TourNavigator, load_config
+
+        cfg = copy.deepcopy(load_config())
+        cfg["navigation"]["scan_match"] = {
+            "enabled": False,
+            "period_s": "abc",
+            "xy_step_m": None,
+            "theta_step_rad": float("nan"),
+            "search_xy_m": True,
+        }
+        hw = SimHardware(cfg)
+        nav = TourNavigator(cfg, hw, hw)  # must not raise
+        self.assertFalse(nav._scan_match_cfg["enabled"])
+        self.assertEqual(nav._scan_match_cfg["period_s"], 1.0)
+        self.assertEqual(nav._scan_match_cfg["xy_step_m"], 0.1)
+        self.assertEqual(nav._scan_match_cfg["theta_step_rad"], 0.04)
+        self.assertEqual(nav._scan_match_cfg["search_xy_m"], 0.3)
 
 
 class _FakeRover:  # not SimHardware -> matching eligible
@@ -294,10 +434,31 @@ class TestMaybeScanMatch(unittest.TestCase):
         self.assertIsNotNone(snap["loc_score"])
         self.assertIsNotNone(snap["loc_correction"])
         self.assertEqual(len(snap["loc_correction"]), 3)
+        self.assertEqual(snap["pose"], (nav.pose.x, nav.pose.y, nav.pose.theta))
         self.assertIn("SCANMATCH", out.getvalue())
         self.assertEqual(nav._last_match_t, 100.0)
         cx, cy = nav.match_grid.world_to_cell(nav.pose.x, nav.pose.y)
         self.assertNotEqual(nav.match_grid.get(cx, cy), OccupancyGrid.OCCUPIED)
+
+    def test_maybe_scan_match_invalid_params_keeps_pose_warns_once(self):
+        # ValueError from match_pose must not abort the drive: keep the
+        # dead-reckoned pose, return False, warn once. _last_match_t is
+        # stamped before the call, so the attempt still throttles.
+        true = Pose(3.0, 4.0, 0.5)
+        nav = _nav_with({"enabled": True, "period_s": 0.0}, true)
+        nav.pose = _perturbed(true)
+        nav._scan_match_cfg["xy_step_m"] = 0.0  # invalid post-init params
+        before = (nav.pose.x, nav.pose.y, nav.pose.theta)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertFalse(nav._maybe_scan_match(scan_from(true), now=100.0))
+            self.assertEqual((nav.pose.x, nav.pose.y, nav.pose.theta), before)
+            self.assertEqual(nav._last_match_t, 100.0)
+            # Second attempt (period elapsed) warns no further.
+            self.assertFalse(nav._maybe_scan_match(scan_from(true), now=200.0))
+            self.assertEqual((nav.pose.x, nav.pose.y, nav.pose.theta), before)
+            self.assertEqual(nav._last_match_t, 200.0)
+        self.assertEqual(out.getvalue().count("SCANMATCH"), 1)
 
     def test_maybe_scan_match_throttle(self):
         true = Pose(3.0, 4.0, 0.5)

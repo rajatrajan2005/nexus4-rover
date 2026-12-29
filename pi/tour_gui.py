@@ -76,6 +76,68 @@ def mark_rectangle(grid: OccupancyGrid, x1: float, y1: float, x2: float, y2: flo
             grid.mark_obstacle_cell(cx, cy)
 
 
+def _scan_match_enabled(value: Any) -> bool:
+    """True only for boolean True or int 1; strings/None/etc. are disabled."""
+    return value is True or (type(value) is int and value == 1)
+
+
+def _finite_float_or_default(value: Any, default: float) -> float:
+    """float(value) iff value is a finite non-bool int/float, else default."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return float(default)
+    number = float(value)
+    return number if math.isfinite(number) else float(default)
+
+
+def _checked_float(
+    value: Any, default: float, *, positive: bool = False, nonnegative: bool = False
+) -> float:
+    number = _finite_float_or_default(value, default)
+    if positive and not number > 0:
+        return float(default)
+    if nonnegative and not number >= 0:
+        return float(default)
+    return number
+
+
+def parse_scan_match_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Strict, fail-safe parser for navigation.scan_match (shared parser).
+
+    Hand-edited values never raise: enabled is True only for boolean True
+    or int 1, numerics must be finite non-bool int/float, steps must be
+    > 0 and search/period >= 0; any invalid value falls back to that
+    key's spec default. max_range precedence is preserved:
+    scan_match.max_range -> grid.lidar_max_range_m -> 8.0 (an invalid
+    value at one level falls through to the next level's default).
+    """
+    if not isinstance(cfg, dict):
+        cfg = {}
+    navigation = cfg.get("navigation", {})
+    if not isinstance(navigation, dict):
+        navigation = {}
+    sm = navigation.get("scan_match", {})
+    if not isinstance(sm, dict):
+        sm = {}
+    grid_cfg = cfg.get("grid", {})
+    if not isinstance(grid_cfg, dict):
+        grid_cfg = {}
+    grid_max_range = _finite_float_or_default(grid_cfg.get("lidar_max_range_m"), 8.0)
+    return {
+        "enabled": _scan_match_enabled(sm.get("enabled", False)),
+        "period_s": _checked_float(sm.get("period_s"), 1.0, nonnegative=True),
+        "max_range": _finite_float_or_default(sm.get("max_range"), grid_max_range),
+        "search_xy_m": _checked_float(sm.get("search_xy_m"), 0.3, nonnegative=True),
+        "search_theta_rad": _checked_float(
+            sm.get("search_theta_rad"), 0.12, nonnegative=True
+        ),
+        "xy_step_m": _checked_float(sm.get("xy_step_m"), 0.1, positive=True),
+        "theta_step_rad": _checked_float(sm.get("theta_step_rad"), 0.04, positive=True),
+        "min_hit_frac": _finite_float_or_default(sm.get("min_hit_frac"), 0.35),
+        "min_improve": _finite_float_or_default(sm.get("min_improve"), 0.10),
+        "min_margin": _finite_float_or_default(sm.get("min_margin"), 0.05),
+    }
+
+
 def make_controller(cfg: dict[str, Any]) -> PurePursuit:
     r, n = cfg["robot"], cfg["navigation"]
     return PurePursuit(
@@ -191,27 +253,9 @@ class TourNavigator:
         self._cancel = threading.Event()
         self._lock = threading.Lock()
         self._total_dist = 0.0
-        _sm = cfg.get("navigation", {}).get("scan_match", {}) or {}
-        if not isinstance(_sm, dict):
-            _sm = {}
-        self._scan_match_cfg: dict[str, Any] = {
-            "enabled": bool(_sm.get("enabled", False)),
-            "period_s": float(_sm.get("period_s", 1.0)),
-            "max_range": float(
-                _sm.get(
-                    "max_range",
-                    cfg.get("grid", {}).get("lidar_max_range_m", 8.0),
-                )
-            ),
-            "search_xy_m": float(_sm.get("search_xy_m", 0.3)),
-            "search_theta_rad": float(_sm.get("search_theta_rad", 0.12)),
-            "xy_step_m": float(_sm.get("xy_step_m", 0.1)),
-            "theta_step_rad": float(_sm.get("theta_step_rad", 0.04)),
-            "min_hit_frac": float(_sm.get("min_hit_frac", 0.35)),
-            "min_improve": float(_sm.get("min_improve", 0.10)),
-            "min_margin": float(_sm.get("min_margin", 0.05)),
-        }
+        self._scan_match_cfg: dict[str, Any] = parse_scan_match_cfg(cfg)
         self._last_match_t = 0.0
+        self._scan_match_warned = False
         self.status: dict[str, Any] = {
             "state": "READY",
             "destination": "",
@@ -321,13 +365,26 @@ class TourNavigator:
         # falling back to grid.lidar_max_range_m, default 8.0); the rest of
         # the keys map 1:1 onto match_pose kwargs.
         kwargs = {k: v for k, v in cfg.items() if k not in ("enabled", "period_s")}
-        corrected, info = match_pose(self.match_grid, self.pose, scan, **kwargs)
+        try:
+            corrected, info = match_pose(self.match_grid, self.pose, scan, **kwargs)
+        except ValueError as exc:
+            # Safe failure is keeping the dead-reckoned pose, not aborting
+            # the drive; _last_match_t was already stamped above.
+            if not getattr(self, "_scan_match_warned", False):
+                self._scan_match_warned = True
+                print(
+                    f"SCANMATCH skipped: invalid matcher parameters ({exc}); "
+                    "keeping dead-reckoned pose",
+                    flush=True,
+                )
+            return False
         if info is None:
             return False
         self.pose = corrected
         with self._lock:
             self.status["loc_score"] = info["score_after"]
             self.status["loc_correction"] = (info["dx"], info["dy"], info["dtheta"])
+            self.status["pose"] = (self.pose.x, self.pose.y, self.pose.theta)
         print(
             f"SCANMATCH dx={info['dx']:+.2f} dy={info['dy']:+.2f} "
             f"dth={info['dtheta']:+.2f} "

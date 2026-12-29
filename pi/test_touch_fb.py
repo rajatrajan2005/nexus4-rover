@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import touch_fb as t
 import wifi_manager
@@ -817,15 +818,15 @@ class DebugPhase4Tests(MenuTestCase):
 
         class P:
             returncode = 0
-            stdout = "done"
+            pid = 999998
 
-        def fake_run(*a, **k):
-            started.set()
-            gate.wait(3)
-            return P()
+            def communicate(self, timeout=None):
+                started.set()
+                gate.wait(3)
+                return ("done", None)
 
-        orig_run = t.subprocess.run
-        t.subprocess.run = fake_run
+        orig_run = t.subprocess.Popen
+        t.subprocess.Popen = lambda *a, **k: P()
         try:
             menu, _nav, fb = self.make_menu()
             menu.activate("debug")
@@ -848,7 +849,74 @@ class DebugPhase4Tests(MenuTestCase):
             self.assertFalse(any("running" in r[2].lower() for r in foot2), foot2)
         finally:
             gate.set()
-            t.subprocess.run = orig_run
+            t.subprocess.Popen = orig_run
+
+
+class DebugAllowlistTimeoutTests(MenuTestCase):
+    """Task 3: DEBUG allow-listed admin commands, honest sudo block, timeouts."""
+
+    def _run_cmd(self, menu, cmd):
+        menu.debug_input = cmd
+        menu.activate("key:ENT")
+
+    def test_sudo_anywhere_blocked_and_never_executed(self):
+        menu, _nav, _fb = self.make_menu()
+        menu.activate("debug")
+        with mock.patch.object(t.subprocess, "Popen") as popen_mock, \
+                mock.patch.object(t.subprocess, "run") as run_mock:
+            self._run_cmd(menu, "echo hi; sudo id")
+            self._run_cmd(menu, "/usr/bin/sudo id")
+        popen_mock.assert_not_called()
+        run_mock.assert_not_called()
+        joined = " ".join(menu.debug_lines).lower()
+        self.assertIn("sudo needs a password", joined)
+        self.assertIn("wifi-status", joined)
+
+    def test_wifi_status_allowlist(self):
+        menu, _nav, _fb = self.make_menu()
+        menu.activate("debug")
+        with mock.patch.object(t.subprocess, "Popen") as popen_mock:
+            self._run_cmd(menu, "wifi-status")
+        popen_mock.assert_not_called()
+        self.assertIn("CLIENT MODE  TestNet  (SSH ON LAN)", menu.debug_lines)
+
+    def test_ap_off_allowlist_delegates_to_wifi_manager(self):
+        self.patch_wifi(disconnect_esp=lambda: (True, "ESP disconnected - Pi back on LAN Wi-Fi (SSH ready)"))
+        menu, _nav, _fb = self.make_menu()
+        menu.activate("debug")
+        self._run_cmd(menu, "ap-off")
+        self.assertTrue(wait_until(lambda: any("ESP disconnected" in ln for ln in menu.debug_lines)))
+
+    def test_timeout_retains_partial_output(self):
+        menu, _nav, _fb = self.make_menu()
+        menu.activate("debug")
+
+        class FakePopen:
+            pid = 999999
+            returncode = -9
+
+            def __init__(self, *a, **k):
+                self.calls = 0
+
+            def communicate(self, timeout=None):
+                self.calls += 1
+                if self.calls == 1:
+                    raise t.subprocess.TimeoutExpired(cmd="journalctl", timeout=timeout, output="partial line\n")
+                return ("partial line\n", None)
+
+        with mock.patch.object(t.subprocess, "Popen", FakePopen), \
+                mock.patch.object(t.os, "killpg", return_value=None):
+            self._run_cmd(menu, "journalctl -u NetworkManager")
+        self.assertTrue(wait_until(lambda: any("partial line" in ln for ln in menu.debug_lines)))
+        self.assertIn("[timeout]", " ".join(menu.debug_lines).lower())
+
+    def test_help_mentions_allowlist_and_momentary_shift(self):
+        menu, _nav, _fb = self.make_menu()
+        menu.activate("debug")
+        self._run_cmd(menu, "help")
+        joined = " ".join(menu.debug_lines)
+        self.assertIn("wifi-status", joined)
+        self.assertIn("momentary", joined)
 
 
 if __name__ == "__main__":

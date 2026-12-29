@@ -28,6 +28,7 @@ import mmap
 import os
 import queue
 import select
+import signal
 import struct
 import subprocess
 import threading
@@ -310,6 +311,8 @@ def draw_wifi_icon(fb: Any, cx: int, cy: int, bars: int,
 
 
 DEBUG_MAX_LINES = 300
+DEBUG_TIMEOUT_DEFAULT = 30   # seconds for ordinary DEBUG commands
+DEBUG_TIMEOUT_LONG = 40      # nmcli/journal-class commands
 
 
 # ---------------------------------------------------------------------------
@@ -1726,7 +1729,7 @@ class TouchMenu:
         # Footer: current working directory + shell hint (raw case), ellipsis-
         # truncated so a long cwd never clips mid-character without notice.
         fx1, fy1, fx2, fy2 = self.footer
-        foot = f"cwd: {self.debug_cwd} | bash | 8s timeout | SHIFT=upper SYM=symbols"
+        foot = f"cwd: {self.debug_cwd} | bash | 30s timeout | SHIFT=upper SYM=symbols"
         favail = fx2 - fx1 - 16
         fshown = fit_text(foot, self.small_scale, favail)
         fy = fy1 + (fy2 - fy1 - 7 * self.small_scale) // 2
@@ -1804,18 +1807,50 @@ class TouchMenu:
             self._debug_log("commands: ls | pwd | cd [dir] | cd ~ | ip addr | cat /etc/hostname")
             self._debug_log("ps | df -h | free -m | vcgencmd measure_temp | ping -c 3 8.8.8.8")
             self._debug_log("systemctl status nexus4-touch | uptime | whoami | uname -a")
-            self._debug_log("SHIFT toggles uppercase letters; SYM shows punctuation.")
-            self._debug_log("sudo needs a password and is blocked here - use SSH for admin tasks.")
+            self._debug_log("admin: wifi-status | ap-on | ap-off | journal")
+            self._debug_log("SHIFT is momentary here (one capital); SYM shows punctuation.")
+            self._debug_log("sudo needs a password and is not available here - use the admin commands above or SSH.")
             self._debug_log("Type 'clear' to wipe output; tap EXIT to leave debug.")
             self.draw()
             return
 
+        # Allow-listed admin commands (exact match, before bash -c). These
+        # delegate to wifi_manager's existing sudo-wrapper paths; no general
+        # sudo is available in the touch console.
+        if low == "wifi-status":
+            self._debug_log(wifi_manager.mode_summary())
+            self.draw()
+            return
+        if low in ("ap-on", "ap-off"):
+            fn = wifi_manager.enable_esp_ap if low == "ap-on" else wifi_manager.disconnect_esp
+
+            def admin_work() -> None:
+                self._debug_running = getattr(self, "_debug_running", 0) + 1
+                try:
+                    _ok, msg = fn()
+                    self._debug_log(str(msg))
+                except Exception as exc:  # noqa: BLE001
+                    self._debug_log(f"ERROR: {exc}")
+                finally:
+                    self._debug_running = max(0, getattr(self, "_debug_running", 1) - 1)
+
+            threading.Thread(target=admin_work, name="debug-admin", daemon=True).start()
+            return
+        if low == "journal":
+            cmd = "journalctl -u nexus4-touch --no-pager -n 40"
+
         parts = cmd.split(None, 1)
         head = parts[0].lower()
         arg = parts[1] if len(parts) > 1 else ""
-        if head == "sudo":
-            self._debug_log("sudo needs a password and is disabled in the touch console.")
-            self._debug_log("Run privileged commands over SSH instead (e.g. ssh nexuspi@<pi-ip>).")
+        # Honest sudo policy: a `sudo` token ANYWHERE in the line (leading,
+        # after ;/&&/|, or as a path) is refused with a clear message,
+        # instead of the old first-token-only check that was bypassable.
+        sep = low
+        for ch in ";|&()<>":
+            sep = sep.replace(ch, " ")
+        if any(tok == "sudo" or tok.endswith("/sudo") for tok in sep.split()):
+            self._debug_log("sudo needs a password and is not available in the touch console.")
+            self._debug_log("Use wifi-status | ap-on | ap-off | journal, or SSH for full admin.")
             self.draw()
             return
         if head == "cd":
@@ -1829,27 +1864,36 @@ class TouchMenu:
             self.draw()
             return
 
+        budget = DEBUG_TIMEOUT_LONG if head in ("nmcli", "journalctl") else DEBUG_TIMEOUT_DEFAULT
+
         def work() -> None:
             self._debug_running = getattr(self, "_debug_running", 0) + 1
             try:
                 try:
-                    p = subprocess.run(
+                    p = subprocess.Popen(
                         ["/bin/bash", "-c", cmd], cwd=str(cwd),
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                        text=True, timeout=8)
-                    text = (p.stdout or "").rstrip("\n")
-                    if p.returncode != 0:
-                        text = (text + "\n" if text else "") + f"[exit {p.returncode}]"
-                    elif not text:
-                        text = "(exit 0)"
-                except subprocess.TimeoutExpired:
-                    text = "TIMEOUT"
+                        text=True, start_new_session=True)
+                    try:
+                        out, _ = p.communicate(timeout=budget)
+                        text = (out or "").rstrip("\n")
+                        if p.returncode != 0:
+                            text = (text + "\n" if text else "") + f"[exit {p.returncode}]"
+                        elif not text:
+                            text = "(exit 0)"
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                        except Exception:
+                            pass
+                        out, _ = p.communicate()
+                        text = ((out or "").rstrip("\n") + "\n" if out else "") + "[timeout]"
                 except Exception as exc:
                     text = f"ERROR: {exc}"
                 # Worker threads only append to the buffer; the main loop redraws.
                 self._debug_log(text)
             finally:
-                self._debug_running = max(0, getattr(self, "_debug_running", 1) - 1)
+                self._debug_running = max(0, getattr(self, "_debug_running", 0) - 1)
 
         threading.Thread(target=work, name="debug-cmd", daemon=True).start()
 
@@ -2074,7 +2118,7 @@ class TouchMenu:
                 self.debug_lines = []
             self._layout()
             self._debug_log("NEXUS-4 DEBUG CONSOLE")
-            self._debug_log(f"bash -c | 8s timeout | cwd: {self.debug_cwd}")
+            self._debug_log(f"bash -c | 30s timeout | cwd: {self.debug_cwd}")
             self._debug_log(
                 "Try: ls, pwd, ip addr, cat /etc/hostname, vcgencmd measure_temp")
             self._debug_log("cwd is kept between commands: cd, cd /tmp, cd ~")

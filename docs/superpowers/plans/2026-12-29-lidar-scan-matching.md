@@ -27,7 +27,7 @@
 
 1. **Repetitive single-wall corridor:** sliding along the wall scores equally everywhere — a reasonable operator expects *no* pose jump. Pinned by Task 2 ambiguity test.
 2. **Matcher enabled on the placeholder (wrong) map:** it would confidently pull poses to imaginary walls. Expected: shipped disabled, gates prevent corrections that never match well. Pinned by Task 3 config-default test; live enable is gated by the tape calibration (Task 6 docs).
-3. **LiDAR mounting offset beyond the ±0.12 rad search:** matcher silently never fires. Expected: no false correction (safe failure), and the harness warns when the winning dtheta sits at a search edge. Pinned by Task 2 systematic-rotation test and Task 5 edge-warning test.
+3. **LiDAR mounting offset beyond the ±0.12 rad search:** a systematic rotation of +0.20 rad still yields an accepted *partial* edge correction (dtheta +0.12, score 0.267→0.533) under the verbatim gates — successive 1 Hz matches converge. Expected: partial edge corrections are accepted (Task 5 harness warns when the winner sits at a search edge, which is the signal to measure/set the real offset); outright rejection is expected only when the residual is large enough that no candidate passes the gates (pinned at +0.24 rad). Controller ruling 2026-12-29 after Task 2 review; spec gates are binding over the plan's earlier "never fires" paraphrase.
 4. **Correction into/through a wall:** expected: candidates whose robot cell is blocked are never selected, and the applied pose is never inside a wall rect. Pinned by Task 2 blocked-candidate test and Task 4 accepted-pose-not-blocked assertion.
 5. **People/dynamic clutter dominate the scan:** expected: no correction, dead reckoning continues. Pinned by Task 1 few-points test and Task 2 diluted-scan test.
 
@@ -118,7 +118,7 @@ git commit -m "nav: scan-matching match_pose core (scoring + search lattice)"
 
 **Interfaces:**
 - Consumes: Task 1 `match_pose` signature (unchanged).
-- Produces: `match_pose` additionally enforces `min_margin` distinct-candidate gate and never returns a pose whose robot cell is OCCUPIED in the scoring grid or out of bounds.
+- Produces: `match_pose` additionally enforces `min_margin` distinct-candidate gate and never returns an *accepted* pose whose robot cell is OCCUPIED in the scoring grid or out of bounds (a blocked current pose may be returned unchanged with `info=None`, per Step 3 fallback semantics).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -146,10 +146,18 @@ def test_blocked_candidate_never_selected(self):
     self.assertNotEqual(room_grid().get(cx, cy), OccupancyGrid.OCCUPIED)
 
 def test_systematic_rotation_beyond_search_no_correction(self):
-    # Scan generated at true theta+0.20 rad (outside +-0.12 search):
-    # safe failure = no correction, never a wrong snap. (Review Focus #3)
-    shifted = Pose(3.0, 4.0, 0.5 + 0.20)
-    corrected, info = match_pose(room_grid(), Pose(3.0, 4.0, 0.5), scan_from(shifted))
+    # Controller ruling 2026-12-29 (Task 2 review): at +0.20 rad systematic
+    # rotation the verbatim gates accept a PARTIAL edge correction
+    # (dtheta +0.12, successive 1 Hz matches converge) — pin that accepted
+    # behavior; rejection is pinned at +0.24 where no candidate passes.
+    # (Review Focus #3)
+    shifted20 = Pose(3.0, 4.0, 0.5 + 0.20)
+    corrected, info = match_pose(room_grid(), Pose(3.0, 4.0, 0.5), scan_from(shifted20))
+    self.assertIsNotNone(info)
+    self.assertAlmostEqual(info["dtheta"], 0.12, places=6)
+    self.assertGreater(info["score_after"], info["score_before"])
+    shifted24 = Pose(3.0, 4.0, 0.5 + 0.24)
+    corrected, info = match_pose(room_grid(), Pose(3.0, 4.0, 0.5), scan_from(shifted24))
     self.assertIsNone(info)
 
 def test_diluted_scan_no_correction(self):

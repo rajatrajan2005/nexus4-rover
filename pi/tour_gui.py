@@ -59,6 +59,15 @@ def build_grid(cfg: dict[str, Any]) -> OccupancyGrid:
     return grid
 
 
+def build_match_grid(cfg: dict[str, Any]) -> OccupancyGrid:
+    """Uninflated scoring grid for scan matching (same rects as build_grid)."""
+    g = cfg["grid"]
+    grid = OccupancyGrid(g["width_m"], g["height_m"], g["resolution_m"])
+    for rect in cfg.get("known_obstacles", []):
+        mark_rectangle(grid, rect["x1"], rect["y1"], rect["x2"], rect["y2"])
+    return grid
+
+
 def mark_rectangle(grid: OccupancyGrid, x1: float, y1: float, x2: float, y2: float) -> None:
     c1 = grid.world_to_cell(min(x1, x2), min(y1, y2))
     c2 = grid.world_to_cell(max(x1, x2), max(y1, y2))
@@ -175,12 +184,34 @@ class TourNavigator:
         self.rover = rover
         self.lidar = lidar
         self.base_grid = build_grid(cfg)
+        self.match_grid = build_match_grid(cfg)
         self.grid = self._fresh_grid()
         self.controller = make_controller(cfg)
         self.pose = Pose(**cfg["start_pose"])
         self._cancel = threading.Event()
         self._lock = threading.Lock()
         self._total_dist = 0.0
+        _sm = cfg.get("navigation", {}).get("scan_match", {}) or {}
+        if not isinstance(_sm, dict):
+            _sm = {}
+        self._scan_match_cfg: dict[str, Any] = {
+            "enabled": bool(_sm.get("enabled", False)),
+            "period_s": float(_sm.get("period_s", 1.0)),
+            "max_range": float(
+                _sm.get(
+                    "max_range",
+                    cfg.get("grid", {}).get("lidar_max_range_m", 8.0),
+                )
+            ),
+            "search_xy_m": float(_sm.get("search_xy_m", 0.3)),
+            "search_theta_rad": float(_sm.get("search_theta_rad", 0.12)),
+            "xy_step_m": float(_sm.get("xy_step_m", 0.1)),
+            "theta_step_rad": float(_sm.get("theta_step_rad", 0.04)),
+            "min_hit_frac": float(_sm.get("min_hit_frac", 0.35)),
+            "min_improve": float(_sm.get("min_improve", 0.10)),
+            "min_margin": float(_sm.get("min_margin", 0.05)),
+        }
+        self._last_match_t = 0.0
         self.status: dict[str, Any] = {
             "state": "READY",
             "destination": "",
@@ -191,6 +222,8 @@ class TourNavigator:
             "elapsed": 0.0,
             "dist_remaining": None,
             "progress": None,
+            "loc_score": None,
+            "loc_correction": None,
         }
         self._thread: threading.Thread | None = None
 

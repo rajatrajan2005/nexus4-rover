@@ -166,5 +166,54 @@ class TestMatchPose(unittest.TestCase):
         self.assertIsNone(info)
 
 
+class TestScanMatchConfig(unittest.TestCase):
+    def test_match_grid_is_uninflated(self):
+        from tour_gui import build_match_grid, build_grid, load_config
+
+        cfg = load_config()  # tour_gui.load_config, pi/tour_map.json
+        mg, bg = build_match_grid(cfg), build_grid(cfg)
+        # a cell 0.2 m beyond a wall rect: blocked in inflated base, free in match grid
+        # (midpoint of the rect: rect["x1"]==0.0 is inside wall_left, so that
+        # corner cell is legitimately occupied in both grids)
+        rect = cfg["known_obstacles"][0]
+        cx, cy = mg.world_to_cell((rect["x1"] + rect["x2"]) / 2, rect["y2"] + 0.2)
+        self.assertTrue(bg.is_blocked_cell(cx, cy))
+        self.assertFalse(mg.is_blocked_cell(cx, cy))
+
+    def test_scan_match_disabled_by_default(self):
+        from tour_gui import TourNavigator, SimHardware, load_config
+
+        cfg = load_config()
+        hw = SimHardware(cfg)
+        nav = TourNavigator(cfg, hw, hw)
+        self.assertFalse(nav._scan_match_cfg["enabled"])
+        snap = nav.snapshot()
+        self.assertIn("loc_score", snap)
+        self.assertIsNone(snap["loc_score"])
+        self.assertIn("loc_correction", snap)
+        self.assertIsNone(snap["loc_correction"])
+
+    def test_scan_match_defaults_when_section_absent(self):
+        import copy
+
+        from tour_gui import TourNavigator, SimHardware, load_config
+
+        cfg = copy.deepcopy(load_config())
+        cfg.get("navigation", {}).pop("scan_match", None)
+        hw = SimHardware(cfg)
+        nav = TourNavigator(cfg, hw, hw)
+        self.assertFalse(nav._scan_match_cfg["enabled"])
+        self.assertEqual(nav._scan_match_cfg["period_s"], 1.0)
+        self.assertEqual(nav._scan_match_cfg["max_range"], 8.0)
+        self.assertEqual(nav._scan_match_cfg["search_xy_m"], 0.3)
+        self.assertEqual(nav._scan_match_cfg["search_theta_rad"], 0.12)
+        self.assertEqual(nav._scan_match_cfg["xy_step_m"], 0.1)
+        self.assertEqual(nav._scan_match_cfg["theta_step_rad"], 0.04)
+        self.assertEqual(nav._scan_match_cfg["min_hit_frac"], 0.35)
+        self.assertEqual(nav._scan_match_cfg["min_improve"], 0.10)
+        self.assertEqual(nav._scan_match_cfg["min_margin"], 0.05)
+        self.assertEqual(nav._last_match_t, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

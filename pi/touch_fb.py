@@ -1048,7 +1048,11 @@ class TouchMenu:
             scale -= 1
             lines = wrap_text(line, scale, avail)
         if len(lines) > 2:
-            lines = lines[:1] + [truncate_ellipsis(" ".join(lines[1:]), scale, avail)]
+            # Keep the TAIL visible: reasons/remedies live at the end.
+            suffix = " ".join(lines[1:])
+            while suffix and text_width("..." + suffix, scale) > avail:
+                suffix = suffix.split(None, 1)[-1] if " " in suffix.strip() else suffix[1:]
+            lines = lines[:1] + ["..." + suffix]
         line_h = 7 * scale + 2
         total_h = len(lines) * line_h - 2
         yy = y1 + max(0, (y2 - y1 - total_h) // 2)
@@ -1850,6 +1854,10 @@ class TouchMenu:
             self.draw()
             return
         if low in ("ap-on", "ap-off"):
+            if getattr(self, "_net_busy", False):
+                self._debug_log("Wi-Fi busy - wait for the current operation to finish.")
+                self.draw()
+                return
             fn = wifi_manager.enable_esp_ap if low == "ap-on" else wifi_manager.disconnect_esp
 
             def admin_work() -> None:
@@ -1934,7 +1942,11 @@ class TouchMenu:
         self._cursor_t = time.monotonic()
         for bx1, by1, bx2, by2, action, label in self.buttons:
             if bx1 <= x <= bx2 and by1 <= y <= by2:
-                print(f"TAP ({x},{y}) -> {action} [{label}]", flush=True)
+                if self.screen == "password" and action.startswith("key:"):
+                    # Never journal-log password characters.
+                    print(f"TAP ({x},{y}) -> key:** [**]", flush=True)
+                else:
+                    print(f"TAP ({x},{y}) -> {action} [{label}]", flush=True)
                 self.pressed = action
                 self._pressed_t = time.monotonic()
                 self.activate(action)
@@ -2110,6 +2122,9 @@ class TouchMenu:
 
             threading.Thread(target=_go_work, name="go-probe", daemon=True).start()
         elif action == "wifi":
+            if self._net_busy:
+                self.draw()
+                return
             try:
                 snap_state = str(self.nav.snapshot().get("state", "")).strip().upper()
             except Exception:
@@ -2175,13 +2190,13 @@ class TouchMenu:
             self.net_status = "Starting ESP AP (NEXUS-4-PI)..."
 
             def do_ap() -> None:
-                self._net_busy = True
                 try:
                     ok, msg = wifi_manager.enable_esp_ap()
                     self.net_status = msg if ok else "Error: " + msg
                 finally:
                     self._net_busy = False
 
+            self._net_busy = True
             self._bg(do_ap)
         elif action == "back":
             self.screen = "main"
@@ -2206,13 +2221,15 @@ class TouchMenu:
                     try:
                         ok, msg = wifi_manager.connect(net["ssid"])
                         if not ok and str(net.get("security", "")).upper() != "OPEN":
-                            self.pending_ssid = net["ssid"]
-                            self.password = ""
-                            self.upper = False
-                            self.pwd_sym = False
+                            # Only mutate UI state if the user is still on
+                            # the network screen (BACK during connect wins).
                             if self.screen == "network":
+                                self.pending_ssid = net["ssid"]
+                                self.password = ""
+                                self.upper = False
+                                self.pwd_sym = False
                                 self.screen = "password"
-                            self.net_status = f"Saved login failed ({msg}) - password for {net['ssid']}"
+                                self.net_status = f"Saved login failed ({msg}) - password for {net['ssid']}"
                             # No draw/layout here: the main loop redraws and
                             # _draw_impl re-layouts when the screen changes.
                         else:
@@ -2261,6 +2278,8 @@ class TouchMenu:
                 pwd = self.password
                 if not pwd:
                     self.net_status = f"Enter a password for {ssid}"
+                elif self._net_busy:
+                    self.net_status = "Wi-Fi busy - please wait"
                 else:
                     self.net_status = f"Connecting to {ssid}..."
 

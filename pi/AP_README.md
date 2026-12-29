@@ -231,7 +231,8 @@ To auto-start the Pi touchscreen menu on boot (installed on the Pi):
   `stop_ap.sh`, `hide_console.sh` and `wifi_connect.sh` (adds *new* Wi-Fi
   networks as root — NetworkManager otherwise denies the unprivileged
   touchscreen service with "Not authorized"; the password travels on
-  stdin, never argv) to root-owned
+  stdin and is written only into a root-only 0600 NM keyfile, never argv)
+  to root-owned
   `/usr/local/sbin/nexus4-*.sh` and writes `/etc/sudoers.d/nexus4-wifi`
   with NOPASSWD scoped to those exact scripts plus
   `systemctl is-active hostapd.service` and
@@ -279,15 +280,24 @@ reckoning from commanded motor speeds, so small drift can accumulate over a long
 tour. `nexus_wifi.ino` already contains encoder ISR and `/odom` support (set
 `CLOSED_LOOP_ENABLED true` after wiring encoders) for higher accuracy later.
 
-## 7. Status (2026-12-28) and deferred items
+## 7. Status (updated 2026-12-29) and deferred items
 
 Verified live: touchscreen UI Phases 1–4 deployed and running on the Pi;
 ESP32 hybrid `WIFI_AP_STA` firmware flashed (STA join on both boot and
 recovery-retry paths, RSSI ≈ −10…−17 dBm); lifted-wheel drive test
 (forward 1 s + turn 0.5 s → `RUN`, then `/estop` latched and `/clear`
-restored). Still open: a wheels-down low-speed real drive (needs a person
-present with a hand on E-STOP) and an on-glass physical tap test (journal
-`TAP` lines). `tour_map.json` waypoints are still placeholders and there is
+restored). Completed 2026-12-29: on-glass physical tap test (DEBUG/WIFI/
+ESP AP ON taps all respond; ERROR with AP off is the expected path) and a
+wheels-down drive test run remotely over SSH with a detached runner
+(AP on → `/health` poll → pulse → client Wi-Fi auto-restore): `35/255`
+produced **no visible motion** under load (motor deadband; health still
+`RUN`, `l=r≈0.077`), while `90/255` forward 1 s + turn 0.5 s moved the
+rover visibly (`RUN`, `l=r=0.293`, RSSI −12…−17 dBm, clean stop). Note for
+calibration: keep commanded duty comfortably above the ~35–90/255 deadband
+(or add a deadband offset in the speed→PWM mapping) before tuning nav
+speeds. Post-reboot behaviour also re-verified: touch service active
+(0 restarts), hostapd/dnsmasq inactive, client-mode SSH on LAN, LiDAR
+~424 pts. `tour_map.json` waypoints are still placeholders and there is
 no battery-voltage sensor or wheel encoders yet (`/odom` reads zero).
 
 Deferred, not yet implemented: manual SSID entry on the network screen,

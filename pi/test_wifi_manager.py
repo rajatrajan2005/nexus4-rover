@@ -484,5 +484,59 @@ class ConnectTest(unittest.TestCase):
         self.assertIn("install_sudoers", msg)
 
 
+class WifiConnectWrapperTest(unittest.TestCase):
+    """Execute pi/wifi_connect.sh with a stub nmcli: password must never reach argv."""
+
+    def _run_wrapper(self, stdin_text: str):
+        import os
+        import subprocess as _sp
+        import tempfile
+
+        wrapper = Path(__file__).resolve().parent / "wifi_connect.sh"
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            fakebin = td / "bin"
+            fakebin.mkdir()
+            log = td / "nmcli.log"
+            fake = fakebin / "nmcli"
+            fake.write_text(
+                "#!/bin/sh\n"
+                'printf "%s\\n" "$@" >> "$FAKE_NMCLI_LOG"\n'
+                'if [ "$1 $2" = "connection show" ]; then exit 1; fi\n'
+                "exit 0\n"
+            )
+            fake.chmod(0o755)
+            env = {
+                "PATH": f"{fakebin}:/usr/bin:/bin",
+                "FAKE_NMCLI_LOG": str(log),
+                "NM_CONN_DIR": str(td / "conn"),
+            }
+            p = _sp.run(["bash", str(wrapper)], input=stdin_text, capture_output=True,
+                        text=True, timeout=15, env=env)
+            log_text = log.read_text() if log.exists() else ""
+            files = list((td / "conn").glob("*.nmconnection")) if (td / "conn").exists() else []
+            contents = {f.name: f.read_text() for f in files}
+            modes = {f.name: oct(f.stat().st_mode & 0o777) for f in files}
+            return p, log_text, contents, modes
+
+    def test_password_never_in_nmcli_argv_and_profile_is_0600(self) -> None:
+        p, log_text, contents, modes = self._run_wrapper("HomeNet\ns3cretpw\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("s3cretpw", log_text)
+        flat = " ".join(log_text.split())
+        self.assertIn("connection load", flat)
+        self.assertIn("connection up", flat)
+        self.assertEqual(len(contents), 1, contents)
+        body = next(iter(contents.values()))
+        self.assertIn("psk=s3cretpw", body)
+        self.assertEqual(next(iter(modes.values())), "0o600")
+
+    def test_open_network_profile_has_no_psk(self) -> None:
+        p, _log, contents, _modes = self._run_wrapper("OpenNet\n\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(contents), 1, contents)
+        self.assertNotIn("psk=", next(iter(contents.values())))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

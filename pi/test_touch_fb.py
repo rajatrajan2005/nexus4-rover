@@ -1022,5 +1022,96 @@ class PasswordUxTests(MenuTestCase):
         self.assertIn("install_sudoers", " ".join(panel))
 
 
+class FixPassTests(MenuTestCase):
+    """Final-review fix pass: busy suppression, late-fail guard, error tail, tap logging."""
+
+    def test_second_connect_tap_ignored_while_busy(self):
+        gate = threading.Event()
+        started = threading.Event()
+        calls = []
+
+        def fake_connect(ssid, pw=None):
+            calls.append(ssid)
+            started.set()
+            gate.wait(3)
+            return (True, f"Connected to {ssid}")
+
+        self.patch_wifi(connect=fake_connect)
+        menu, _nav, _fb = self.make_menu()
+        menu.screen = "password"
+        menu.pending_ssid = "Campus"
+        menu.password = "pw"
+        menu._layout()
+        menu.activate("key:OK")
+        self.assertTrue(started.wait(2))
+        menu.activate("key:OK")  # second tap while busy: must be ignored
+        gate.set()
+        self.assertTrue(wait_until(lambda: not menu._net_busy))
+        self.assertEqual(calls, ["Campus"])
+
+    def test_debug_ap_off_refused_while_net_busy(self):
+        calls = []
+        self.patch_wifi(disconnect_esp=lambda: calls.append(1) or (True, "off"))
+        menu, _nav, _fb = self.make_menu()
+        menu.activate("debug")
+        menu._net_busy = True
+        menu.debug_input = "ap-off"
+        menu.activate("key:ENT")
+        self.assertEqual(calls, [])
+        self.assertIn("busy", " ".join(menu.debug_lines).lower())
+
+    def test_saved_fail_after_back_does_not_clobber(self):
+        gate = threading.Event()
+        started = threading.Event()
+
+        def fake_connect(ssid, pw=None):
+            started.set()
+            gate.wait(3)
+            return (False, "Connect failed: boom")
+
+        self.patch_wifi(connect=fake_connect)
+        menu, _nav, _fb = self.make_menu()
+        menu.screen = "network"
+        menu.net_rows = [row("SavedNet", saved="True")]
+        menu.net_offset = 0
+        menu._layout()
+        menu.activate("net:0")
+        self.assertTrue(started.wait(2))
+        menu.activate("back")
+        gate.set()
+        self.assertTrue(wait_until(lambda: not menu._net_busy))
+        self.assertEqual(menu.screen, "main")
+        self.assertIsNone(menu.pending_ssid)
+
+    def test_very_long_error_tail_visible(self):
+        menu, _nav, fb = self.make_menu()
+        menu.screen = "network"
+        menu.net_status = "Error: " + ("word " * 60) + "install_sudoers.sh"
+        menu._layout()
+        fb.clear_log()
+        menu.draw()
+        y1, y2 = menu.status_box[1], menu.status_box[3]
+        panel = [r[2] for r in fb.raws if y1 - 2 <= r[1] <= y2 + 2]
+        self.assertIn("install_sudoers.sh", " ".join(panel))
+
+    def test_password_tap_not_journal_logged(self):
+        import contextlib
+        import io
+
+        menu, _nav, _fb = self.make_menu()
+        menu.screen = "password"
+        menu.pending_ssid = "Campus"
+        menu.password = ""
+        menu._layout()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            tap_btn(menu, "key:A")
+        out = buf.getvalue()
+        self.assertIn("TAP", out)
+        self.assertNotIn("key:A", out)
+        self.assertNotIn("[A]", out)
+        self.assertNotIn("[a]", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

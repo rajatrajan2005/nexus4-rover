@@ -233,15 +233,28 @@ All 20F+1E fixed in `pi/touch_fb.py` (now md5
 3. ~~Phase 5 live verification~~ — DONE 2026-12-28 (see §5): STA join
    (boot + retry paths), `/health`, lifted-wheel drive + e-stop/clear.
    Remaining: wheels-down low-speed real drive with hand on E-STOP.
-4. Phase 6 (in progress 2026-12-29): `pi/AP_README.md` refreshed for
-   final behaviour (hybrid firmware + backup bin, ch1/g-only AP, watcher
-   script, Phase 1–4 UI: momentary DEBUG SHIFT, blocked-while-DRIVING,
-   ▲▼ scroll/RUNNING, 6-card pager, ESP footer FAULTS/AGE, E-STOP latch;
-   deferred items listed in README §7) — local only, not redeployed.
-   Remaining: wheels-down low-speed drive with hand on E-STOP and on-glass
-   physical tap test (need user present at the Pi); then redeploy/final
-   review. Suites re-verified GREEN locally 2026-12-29 (40+25+link+
-   telemetry+simulator 4/4).
+4. Phase 6 (2026-12-29): `pi/AP_README.md` refreshed for final behaviour
+   (hybrid firmware + backup bin, ch1/g-only AP, watcher script, Phase 1–4
+   UI; deferred items in README §7). Then, after the old saved Wi-Fi died
+   and adding a new network failed with NM "Not authorized", a 3-agent
+   audit (UI/Wi-Fi/terminal) + TDD fixes landed locally and on GitHub
+   **public repo `rajatrajan2005/nexus4-rover`** (secrets scrubbed to
+   env/placeholders, `*.bin` gitignored): root-owned `wifi_connect.sh`
+   wrapper + sudoers rule (`connect()` via `sudo -n`, password on stdin
+   only, "Not authorized" mapped to a reinstall hint); DEBUG allow-list
+   (`wifi-status`, `ap-on`, `ap-off`, `journal`), honest any-token `sudo`
+   refusal, 30 s/40 s timeouts retaining partial output with process-group
+   kill; password-screen momentary SHIFT + SYM/SPACE keys, `_net_busy`
+   guards, late-switch suppression, 2-line wrapped errors, saved-fail
+   reason preserved. Suites GREEN 2026-12-29: touch_fb 53, wifi_manager
+   29, wifi_link/telemetry PASS, simulator 4/4. Pi joined the new LAN at
+   `10.95.239.62` (same host key as `192.168.50.1`); SSH/sudo password is
+   in `pi/deploy.exp` history — repo copy now reads `$NEXUS4_PI_PASSWORD`.
+   Correction: `pi_ssh.exp`/`pi_scp.exp` cited in §2/§8 do **not** exist;
+   `deploy.exp` is the only SSH helper. Remaining: deploy Tasks 2–4 to Pi
+   + rerun `install_sudoers.sh` + on-device smoke test (add new network
+   via touchscreen, DEBUG allow-list), wheels-down drive + physical tap
+   test (user present).
 
 ## 8. Relevant files
 
@@ -255,5 +268,8 @@ All 20F+1E fixed in `pi/touch_fb.py` (now md5
 - `pi/AP_README.md`, `pi/tour_map.json`, `pi/nexus4-touch.service`
 - Existing suites: `pi/test_wifi_link.py`, `pi/test_wifi_manager.py`,
   `pi/test_rover_telemetry.py`, `pi/simulator.py`
-- SSH/SCP helpers in `pi/`: `pi_ssh.exp`, `pi_scp.exp` (password `[REDACTED]`)
+- SSH/SCP helper in `pi/`: `deploy.exp` (password from `$NEXUS4_PI_PASSWORD`;
+  `pi_ssh.exp`/`pi_scp.exp` mentioned earlier do not exist)
+- Public GitHub repo: `rajatrajan2005/nexus4-rover` (scrubbed baseline
+  2026-12-29; firmware `.bin` files intentionally not tracked)
 - `memory/nexus4-chat-memory.md` — this file, the graphify memory source.

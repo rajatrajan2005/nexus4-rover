@@ -163,7 +163,8 @@ keyboard (blocked while the rover is DRIVING, and auto-closed if a drive
 starts). Type a shell command and tap **ENT**; output appears in the dense
 panel above the input line (≥9 lines, **▲▼** scroll keys with a `SCROLL n`
 footer suffix, a yellow `RUNNING` suffix while a command is in flight,
-8 s command timeout). The keyboard
+30 s command timeout, 40 s for `nmcli`/`journalctl`-class commands, with
+partial output retained on timeout and the process group killed). The keyboard
 starts **lowercase** (commands are stored/executed in real case, e.g.
 `ip addr`, not `IP ADDR`); **SHIFT** is momentary in DEBUG (one capital
 letter, then auto-lowercase + relayout; highlighted while active), **SYM** toggles the punctuation/symbol
@@ -173,9 +174,11 @@ the line, and **EXIT** / **BACK** return to the menu. Output preserves case
 **and** spaces/indentation (`wrap_terminal`); the buffer is capped at 300
 lines. Commands run via `/bin/bash -c` as the `nexuspi` user with a
 persistent working directory (`cd`, `cd ~`, `pwd` work; the footer shows
-`cwd: ... | bash | 8s timeout`), stdout+stderr merged, `[exit N]` on
-failure. Leading `sudo` is not executed (no password prompt on-screen) —
-run privileged commands over SSH. Useful ones: `ip addr`, `pwd`, `cd ~`,
+`cwd: ... | bash | 30s timeout`), stdout+stderr merged, `[exit N]` on
+failure. `sudo` is not available in the touch console (any `sudo` token in
+the line is refused with a message) — use the allow-listed admin commands
+`wifi-status`, `ap-on`, `ap-off`, `journal` (these delegate to
+`wifi_manager`'s root-owned wrappers), or SSH for full admin. Useful ones: `ip addr`, `pwd`, `cd ~`,
 `ls`, `systemctl status nexus4-touch`, `ps`, `vcgencmd measure_temp`,
 `cat /proc/loadavg`, `ping -c 3 8.8.8.8`. `help` lists these, `clear`
 wipes the buffer.
@@ -217,14 +220,18 @@ To auto-start the Pi touchscreen menu on boot (installed on the Pi):
   scan is busy); scanning shows an animated status and an empty/error
   state. Tap a saved/open network to connect, or
   enter a WPA password with the on-screen keyboard — dedicated masked input
-  field, **CLEAR / DEL / SHIFT / CONNECT** keys (lowercase default, SHIFT
-  highlighted when active). **`ESP AP ON`** switches back to rover/AP mode.
+  field, **CLEAR / DEL / SHIFT / SYM / SPACE / CONNECT** keys (lowercase
+  default; SHIFT is momentary — one capital then auto-lowercase, same as
+  DEBUG; SYM for punctuation). **`ESP AP ON`** switches back to rover/AP mode.
   (`wifi_manager.scan_networks()` returns `ssid/signal/security/saved/
   in_use/chan/security_raw`, security normalized via `normalize_security()`,
   tiers via `signal_bars()`.)
 - One-time permission setup so the buttons work without a sudo prompt:
   `sudo bash ~/nexus4/pi/install_sudoers.sh`. It copies `setup_ap.sh`,
-  `stop_ap.sh` and `hide_console.sh` to root-owned
+  `stop_ap.sh`, `hide_console.sh` and `wifi_connect.sh` (adds *new* Wi-Fi
+  networks as root — NetworkManager otherwise denies the unprivileged
+  touchscreen service with "Not authorized"; the password travels on
+  stdin, never argv) to root-owned
   `/usr/local/sbin/nexus4-*.sh` and writes `/etc/sudoers.d/nexus4-wifi`
   with NOPASSWD scoped to those exact scripts plus
   `systemctl is-active hostapd.service` and
@@ -245,10 +252,10 @@ To auto-start the Pi touchscreen menu on boot (installed on the Pi):
 Headless verification tests (no display needed):
 ```bash
 python3 test_wifi_link.py          # motor command mapping + keepalive + stop
-python3 test_wifi_manager.py       # nmcli scan parsing, security/signal helpers
+python3 test_wifi_manager.py       # nmcli scan parsing, security/signal helpers, connect wrapper (29 tests)
 python3 test_rover_telemetry.py    # probe_health, always-send E-STOP, nav progress
 python3 test_tour_nav.py           # all 4 destinations via the GUI's navigation stack
-python3 test_touch_fb.py           # touchscreen UI: DEBUG/True-case, network pager, E-STOP latch (40 tests)
+python3 test_touch_fb.py           # touchscreen UI: DEBUG/True-case, network pager, E-STOP latch (53 tests)
 python3 simulator.py               # independent 2D raycast simulator
 ```
 

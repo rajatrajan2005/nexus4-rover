@@ -216,6 +216,20 @@ class TestScanMatchConfig(unittest.TestCase):
         self.assertEqual(nav._scan_match_cfg["min_margin"], 0.05)
         self.assertEqual(nav._last_match_t, 0.0)
 
+    def test_scan_match_max_range_precedence(self):
+        # Whitelist precedence: navigation.scan_match.max_range wins over
+        # grid.lidar_max_range_m (which wins over the 8.0 default).
+        import copy
+
+        from tour_gui import TourNavigator, SimHardware, load_config
+
+        cfg = copy.deepcopy(load_config())
+        cfg.setdefault("navigation", {}).setdefault("scan_match", {})["max_range"] = 5.5
+        cfg.setdefault("grid", {})["lidar_max_range_m"] = 6.5
+        hw = SimHardware(cfg)
+        nav = TourNavigator(cfg, hw, hw)
+        self.assertEqual(nav._scan_match_cfg["max_range"], 5.5)
+
 
 class _FakeRover:  # not SimHardware -> matching eligible
     connected = True

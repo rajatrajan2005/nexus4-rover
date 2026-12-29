@@ -280,6 +280,63 @@ reckoning from commanded motor speeds, so small drift can accumulate over a long
 tour. `nexus_wifi.ino` already contains encoder ISR and `/odom` support (set
 `CLOSED_LOOP_ENABLED true` after wiring encoders) for higher accuracy later.
 
+### Scan-matching localization (`navigation.scan_match`)
+
+About once per second, right after the LiDAR scan is fetched and before the
+grid rebuild / arrival check, `TourNavigator` scores small pose offsets
+(±0.3 m in x/y, ±0.12 rad in heading) by the fraction of scan endpoints
+landing on OCCUPIED cells of a dedicated uninflated grid built from
+`known_obstacles`, and applies the winner only if the hit-fraction,
+improvement, and ambiguity-margin gates all pass — so "arrived" is judged
+against a room-anchored pose instead of pure dead reckoning. TourNavigator
+only; skipped for `SimHardware`.
+
+```json
+"navigation": {
+  ...
+  "scan_match": {
+    "enabled": false,
+    "period_s": 1.0,
+    "search_xy_m": 0.3,
+    "search_theta_rad": 0.12,
+    "xy_step_m": 0.1,
+    "theta_step_rad": 0.04,
+    "min_hit_frac": 0.35,
+    "min_improve": 0.10,
+    "min_margin": 0.05
+  }
+}
+```
+
+**Enable only after tape calibration** — the shipped default is
+`enabled: false` (and an older `tour_map.json` with no `scan_match` section
+behaves as disabled), because matching against the placeholder map would
+confidently pull poses to imaginary walls. `max_range` precedence is
+explicit and authoritative: `navigation.scan_match.max_range` →
+`grid.lidar_max_range_m` → `8.0` (omit `scan_match.max_range` to fall back
+to `grid.lidar_max_range_m`).
+
+Staged live validation, in order (hand on the E-STOP throughout):
+
+1. **Offset check:** run `python3 pi/scanmatch_check.py --selftest`
+   (synthetic, no hardware) to sanity-check the matcher, and confirm the
+   LiDAR mounting/`angle_offset_deg` alignment — an `EDGE WARNING` at the
+   ±0.12 rad search edge (surfaced live at the stationary tape-measured
+   pose in step 2) is the signal to measure and set the real offset.
+2. **Stationary live:** stop the touch service (`sudo systemctl stop
+   nexus4-touch`, it owns `/dev/ttyUSB0`), run
+   `python3 pi/scanmatch_check.py --x X --y Y --theta-deg D` at the
+   tape-measured pose, then restart it (`sudo systemctl start nexus4-touch`).
+   Expect a match (or gate rejection) from the measured pose, not a large
+   correction.
+3. **Driven:** tape-calibrate the map, set `enabled: true`, and drive short
+   legs at low speed with a hand near the E-STOP, confirming corrections are
+   small and scores healthy.
+4. **Full tour:** only then run a full destination tour.
+
+Status: scan-matching shipped **disabled**, pending tape calibration +
+staged live validation (see §7) — do not enable it on the placeholder map.
+
 ## 7. Status (updated 2026-12-29) and deferred items
 
 Verified live: touchscreen UI Phases 1–4 deployed and running on the Pi;
@@ -299,6 +356,13 @@ speeds. Post-reboot behaviour also re-verified: touch service active
 (0 restarts), hostapd/dnsmasq inactive, client-mode SSH on LAN, LiDAR
 ~424 pts. `tour_map.json` waypoints are still placeholders and there is
 no battery-voltage sensor or wheel encoders yet (`/odom` reads zero).
+
+- Scan-matching localization landed locally 2026-12-29 (`nav_core.match_pose`,
+  `TourNavigator` hook, `scanmatch_check.py` harness; local suites GREEN) —
+  **live validation pending**: it ships disabled (`navigation.scan_match.enabled:
+  false` in `tour_map.json`) pending tape calibration of the real map and the
+  staged live validation in §6. Do not claim it live-validated until that
+  has happened at the rover.
 
 Deferred, not yet implemented: manual SSID entry on the network screen,
 hold-to-repeat on the DEL key, dirty-redraw flicker fix, and a LiDAR

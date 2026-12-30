@@ -700,6 +700,7 @@ class TouchMenu:
         self.debug_cwd: Path = Path.home()   # persistent between commands
         self._debug_running = 0            # background debug commands in flight
         self._notice = ""                  # transient footer notice (e.g. DEBUG blocked)
+        self._power_confirm_until = 0.0     # POWER button armed-until timestamp (two-tap confirm)
         self._debug_lock = threading.Lock()
         self.dbg_sym = False
         self.pwd_sym = False     # password-screen SYM layer state
@@ -830,6 +831,11 @@ class TouchMenu:
         self.buttons.append((w - pad - estop_w - gap - debug_w - gap - wifi_w, pad,
                              w - pad - estop_w - gap - debug_w - gap, pad + header_h,
                              "wifi", "ESP WIFI OFF" if wifi_manager.is_ap_mode() else "WIFI"))
+        if w >= 700:  # POWER left of WIFI (two-tap confirm -> clean OS poweroff)
+            _wifi_x1 = w - pad - estop_w - gap - debug_w - gap - wifi_w
+            _power_w = max(96, w // 11)
+            self.buttons.append((_wifi_x1 - gap - _power_w, pad, _wifi_x1 - gap,
+                                 pad + header_h, "power", "POWER"))
 
     def _layout_network(self) -> None:
         w, h = self.fb.width, self.fb.height
@@ -1681,6 +1687,12 @@ class TouchMenu:
                 fg = (20, 30, 40)
                 scale = min(self.font_scale, max(2, self.header_scale))
                 rim = None
+            elif action == "power":
+                scale = min(self.font_scale, max(2, self.header_scale))
+                if time.monotonic() < getattr(self, "_power_confirm_until", 0):
+                    bg = RED; label = "SURE?"; rim = WHITE
+                else:
+                    bg = (54, 68, 92); rim = None
             elif action == "back":
                 bg = (36, 50, 74)
                 scale = min(self.font_scale, max(1, (bw - 24) // max(1, text_width(label, 1))))
@@ -2212,7 +2224,23 @@ class TouchMenu:
                 return
 
         # ---------- Main / network / password actions ----------
-        if action == "estop":
+        if action == "power":
+            now = time.monotonic()
+            if now < getattr(self, "_power_confirm_until", 0):
+                self._notice = "POWERING OFF..."
+                self.nav.cancel("Powering off")
+
+                def _do_poweroff() -> None:
+                    try:
+                        subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "poweroff"], timeout=10)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_do_poweroff, name="poweroff", daemon=True).start()
+            else:
+                self._power_confirm_until = now + 5.0
+                self._notice = "Tap POWER again within 5s to shut down"
+        elif action == "estop":
             def _do_estop() -> None:
                 try:
                     if hasattr(rover, "estop"):

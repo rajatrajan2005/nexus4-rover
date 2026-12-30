@@ -20,6 +20,7 @@ install -m 0755 -o root -g root "$HERE/wifi_connect.sh" /usr/local/sbin/nexus4-w
 cat > "$UNIT" <<EOF
 # NEXUS-4 touchscreen network switch + console hide (scoped to exact commands)
 nexuspi ALL=(root) NOPASSWD: $SYSTEMCTL is-active hostapd.service
+nexuspi ALL=(root) NOPASSWD: $SYSTEMCTL poweroff
 nexuspi ALL=(root) NOPASSWD: $SYSTEMDRUN --unit=nexus4-ap-setup --collect $BASH /usr/local/sbin/nexus4-setup-ap.sh
 nexuspi ALL=(root) NOPASSWD: $BASH /usr/local/sbin/nexus4-stop-ap.sh
 nexuspi ALL=(root) NOPASSWD: $BASH /usr/local/sbin/nexus4-hide-console.sh

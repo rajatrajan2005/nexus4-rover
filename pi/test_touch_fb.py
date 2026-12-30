@@ -1236,5 +1236,50 @@ class LidarPortTests(unittest.TestCase):
             self.assertIsNone(find_lidar_port())
 
 
+class PowerButtonTests(MenuTestCase):
+    def test_layout_has_power_left_of_wifi(self):
+        menu, nav, fb = self.make_menu()
+        p = btn(menu, "power")
+        w = btn(menu, "wifi")
+        self.assertLess(p[2], w[0])                          # POWER left of WIFI
+        self.assertEqual(btn(menu, "estop")[2], fb.width - max(8, fb.width // 64))
+
+    def test_first_tap_arms_only(self):
+        menu, nav, fb = self.make_menu()
+        with mock.patch.object(t.subprocess, "run") as run:
+            tap_btn(menu, "power")
+            self.assertFalse(run.called)
+            self.assertGreater(menu._power_confirm_until, time.monotonic())
+
+    def test_second_tap_powers_off(self):
+        menu, nav, fb = self.make_menu()
+        with mock.patch.object(t.subprocess, "run") as run:
+            tap_btn(menu, "power")
+            tap_btn(menu, "power")
+            self.assertTrue(wait_until(lambda: run.called, timeout=3.0))
+            argv = run.call_args[0][0]
+            self.assertEqual(list(argv), ["sudo", "-n", "/usr/bin/systemctl", "poweroff"])
+
+    def test_expired_confirm_rearms(self):
+        menu, nav, fb = self.make_menu()
+        menu._power_confirm_until = time.monotonic() - 1.0
+        with mock.patch.object(t.subprocess, "run") as run:
+            tap_btn(menu, "power")
+            time.sleep(0.3)
+            self.assertFalse(run.called)
+            self.assertGreater(menu._power_confirm_until, time.monotonic())
+
+    def test_label_switches_when_armed(self):
+        menu, nav, fb = self.make_menu()
+        tap_btn(menu, "power")
+        fb.clear_log()
+        menu.draw()
+        self.assertTrue(any("SURE" in g[2] for g in fb.glyphs), fb.glyphs)
+        menu._power_confirm_until = time.monotonic() - 1.0
+        fb.clear_log()
+        menu.draw()
+        self.assertTrue(any("POWER" in g[2] for g in fb.glyphs), fb.glyphs)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

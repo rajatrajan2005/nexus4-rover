@@ -34,7 +34,7 @@ from typing import Any
 
 import nav_core
 from lidar_c1 import RPLidarC1, find_lidar_port
-from nav_core import LidarScan, OccupancyGrid, Pose, PurePursuit, astar, match_pose
+from nav_core import LidarScan, OccupancyGrid, Pose, PurePursuit, apply_deadband, astar, match_pose
 from wifi_link import DEFAULT_ESP_IP, WifiRover
 
 HERE = Path(__file__).resolve().parent
@@ -152,6 +152,7 @@ def make_controller(cfg: dict[str, Any]) -> PurePursuit:
         heading_slowdown_rad=n["heading_slowdown_rad"],
         obstacle_stop_distance_m=n["obstacle_stop_distance_m"],
         obstacle_slow_distance_m=n["obstacle_slow_distance_m"],
+        deadband_pwm=int(r.get("deadband_pwm", 0)),
     )
 
 
@@ -214,7 +215,8 @@ class SimHardware:
         if dt is None:
             dt = 1.0 / self.cfg["navigation"]["control_hz"]
         scale = r["max_linear_speed_mps"] / max(r["max_wheel_speed"], 1)
-        vl, vr = left * scale, right * scale
+        db = int(r.get("deadband_pwm", 0))
+        vl, vr = apply_deadband(left, db) * scale, apply_deadband(right, db) * scale
         v = 0.5 * (vl + vr)
         omega = (vr - vl) / max(r["wheel_base_m"], 0.01)
         self.pose.x += v * math.cos(self.pose.theta) * dt
@@ -334,7 +336,8 @@ class TourNavigator:
     def _update_pose(self, left: int, right: int, dt: float) -> None:
         r = self.cfg["robot"]
         scale = r["max_linear_speed_mps"] / max(r["max_wheel_speed"], 1)
-        vl, vr = left * scale, right * scale
+        db = int(r.get("deadband_pwm", 0))
+        vl, vr = apply_deadband(left, db) * scale, apply_deadband(right, db) * scale
         v = 0.5 * (vl + vr)
         omega = (vr - vl) / max(r["wheel_base_m"], 0.01)
         self.pose.x += v * math.cos(self.pose.theta) * dt

@@ -43,6 +43,15 @@ def clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
 
+def apply_deadband(pwm: float, deadband_pwm: float) -> float:
+    """Effective PWM after motor deadband: 0 within ±deadband, else
+    sign * (|pwm| - deadband). Measured on the real rover 2026-12-30:
+    ground speed ≈ 0.00111 * (|pwm| - 60) m/s (tape-measured)."""
+    if abs(pwm) <= deadband_pwm:
+        return 0
+    return pwm - deadband_pwm if pwm > 0 else pwm + deadband_pwm
+
+
 def normalize_angle(angle: float) -> float:
     """Wrap angle to [-pi, pi]."""
     while angle > math.pi:
@@ -546,6 +555,7 @@ class PurePursuit:
         heading_slowdown_rad: float = 0.8,
         obstacle_stop_distance_m: float = 0.45,
         obstacle_slow_distance_m: float = 0.9,
+        deadband_pwm: int = 0,
     ):
         self.wheel_base_m = wheel_base_m
         self.wheel_diameter_m = wheel_diameter_m
@@ -558,6 +568,7 @@ class PurePursuit:
         self.heading_slowdown_rad = heading_slowdown_rad
         self.obstacle_stop_distance_m = obstacle_stop_distance_m
         self.obstacle_slow_distance_m = obstacle_slow_distance_m
+        self.deadband_pwm = deadband_pwm
 
     def wheel_rpm(self, linear_mps: float) -> float:
         """Wheel rotational speed (rpm) for a desired linear wheel speed."""
@@ -568,10 +579,12 @@ class PurePursuit:
         # Linear mapping: max_linear_speed_mps -> max_pwm. This is a calibration
         # placeholder; real robots should map PWM to measured wheel speed
         # (see wheel_rpm() for the wheel-diameter relationship).
-        if self.max_linear_speed_mps <= 0:
+        if self.max_linear_speed_mps <= 0 or linear_mps == 0:
             return 0
-        scaled = (linear_mps / self.max_linear_speed_mps) * self.max_pwm
-        return int(clamp(round(scaled), -self.max_pwm, self.max_pwm))
+        # Inverse of the deadband ground-speed model used by the
+        # simulator/dead-reckoning: pwm = deadband + |v| * max_pwm/max_linear.
+        scaled = self.deadband_pwm + (abs(linear_mps) / self.max_linear_speed_mps) * self.max_pwm
+        return int(clamp(round(scaled), -self.max_pwm, self.max_pwm) * (1 if linear_mps > 0 else -1))
 
     def _find_lookahead_point(self, pose: Pose, path: Sequence[Point]) -> Optional[Point]:
         if not path:
@@ -716,6 +729,7 @@ class Navigator:
             heading_slowdown_rad=float(nav_cfg.get("heading_slowdown_rad", 0.8)),
             obstacle_stop_distance_m=float(nav_cfg.get("obstacle_stop_distance_m", 0.45)),
             obstacle_slow_distance_m=float(nav_cfg.get("obstacle_slow_distance_m", 0.9)),
+            deadband_pwm=int(robot.get("deadband_pwm", 0)),
         )
 
         # Static map: known obstacles, inflated once for safety clearance.

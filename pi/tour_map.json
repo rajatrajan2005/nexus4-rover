@@ -3,9 +3,10 @@
     "wheel_base_m": 0.42,
     "wheel_diameter_m": 0.125,
     "max_wheel_speed": 255,
-    "max_linear_speed_mps": 0.6,
-    "cruise_speed_mps": 0.35,
-    "slow_speed_mps": 0.15
+    "max_linear_speed_mps": 0.28,
+    "deadband_pwm": 60,
+    "cruise_speed_mps": 0.19,
+    "slow_speed_mps": 0.06
   },
   "grid": {
     "width_m": 16.0,

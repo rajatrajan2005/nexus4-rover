@@ -1,6 +1,6 @@
 import json, math, statistics, sys, time
 sys.path.insert(0, "/home/nexuspi/nexus4/pi")
-from nav_core import OccupancyGrid, Pose
+from nav_core import OccupancyGrid, Pose, apply_deadband
 from lidar_c1 import RPLidarC1
 from tour_gui import load_config
 from wifi_link import WifiRover, probe_health
@@ -13,6 +13,7 @@ pose = Pose(8.0, 6.0, 0.0)  # proxy-map frame: grid centre (corner start clipped
 traj = [[pose.x, pose.y, pose.theta]]
 rset = cfg["robot"]
 SCALE = rset["max_linear_speed_mps"] / max(rset["max_wheel_speed"], 1)
+DEADBAND = int(rset.get("deadband_pwm", 0))
 
 def log(*a):
     print(*a, flush=True)
@@ -25,7 +26,7 @@ def save():
         json.dump(data, f)
 
 def integrate(p, l, r, dt):
-    vl, vr = l * SCALE, r * SCALE
+    vl, vr = apply_deadband(l, DEADBAND) * SCALE, apply_deadband(r, DEADBAND) * SCALE
     v = 0.5 * (vl + vr)
     omega = (vr - vl) / max(rset["wheel_base_m"], 0.01)
     p.x = min(max(p.x + v * math.cos(p.theta) * dt, 0.0), gset["width_m"])

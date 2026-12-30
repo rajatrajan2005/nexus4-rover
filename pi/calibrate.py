@@ -20,7 +20,7 @@ import math
 import sys
 import time
 
-from nav_core import Pose
+from nav_core import Pose, apply_deadband
 from tour_gui import load_config
 from wifi_link import DEFAULT_ESP_IP, WifiRover
 
@@ -42,7 +42,8 @@ def drive_key(rover: WifiRover, key: str, speed: int) -> tuple[int, int]:
 def update_pose(pose: Pose, left: int, right: int, dt: float, cfg: dict) -> None:
     r = cfg["robot"]
     scale = r["max_linear_speed_mps"] / max(r["max_wheel_speed"], 1)
-    vl, vr = left * scale, right * scale
+    db = int(r.get("deadband_pwm", 0))
+    vl, vr = apply_deadband(left, db) * scale, apply_deadband(right, db) * scale
     v, omega = 0.5 * (vl + vr), (vr - vl) / max(r["wheel_base_m"], 0.01)
     pose.x += v * math.cos(pose.theta) * dt
     pose.y += v * math.sin(pose.theta) * dt

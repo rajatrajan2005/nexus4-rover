@@ -29,7 +29,7 @@ THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if THIS_DIR not in sys.path:
     sys.path.insert(0, THIS_DIR)
 
-from nav_core import LidarScan, Navigator, Pose, clamp, load_tour_config, normalize_angle
+from nav_core import LidarScan, Navigator, Pose, apply_deadband, clamp, load_tour_config, normalize_angle
 
 
 Point = Tuple[float, float]
@@ -162,13 +162,14 @@ class DifferentialDriveSim:
         self.wheel_base = float(robot.get("wheel_base_m", 0.42))
         self.max_pwm = int(robot.get("max_wheel_speed", 255))
         self.max_linear_speed = float(robot.get("max_linear_speed_mps", 0.6))
+        self.deadband_pwm = int(robot.get("deadband_pwm", 0))
         self.noise_scale = noise_scale
         self.heading_noise = heading_noise
         self.rng = random.Random(seed)
 
     def pwm_to_speed(self, pwm: int) -> float:
         pwm = int(clamp(pwm, -self.max_pwm, self.max_pwm))
-        return (pwm / self.max_pwm) * self.max_linear_speed
+        return (apply_deadband(pwm, self.deadband_pwm) / self.max_pwm) * self.max_linear_speed
 
     def step(self, pose: Pose, left_pwm: int, right_pwm: int, dt: float) -> Pose:
         v_l = self.pwm_to_speed(left_pwm)
@@ -333,7 +334,7 @@ def format_result(result: dict) -> str:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Headless 2D simulator for NEXUS-4 rover navigation")
     parser.add_argument("--map", default=os.path.join(THIS_DIR, "tour_map.json"), help="Path to tour_map.json")
-    parser.add_argument("--timeout", type=float, default=90.0, help="Per-destination timeout in seconds")
+    parser.add_argument("--timeout", type=float, default=150.0, help="Per-destination timeout in seconds")
     parser.add_argument("--verbose", action="store_true", help="Print periodic progress")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     args = parser.parse_args(argv)

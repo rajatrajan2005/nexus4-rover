@@ -2,6 +2,7 @@
 """Headless end-to-end test of the GUI's navigation stack (TourNavigator + SimHardware)."""
 from __future__ import annotations
 
+import copy
 import time
 
 from nav_core import Pose
@@ -9,7 +10,10 @@ from tour_gui import SimHardware, TourNavigator, load_config
 
 
 def main() -> int:
-    cfg = load_config()
+    cfg = copy.deepcopy(load_config())
+    # Calibrated cruise (0.19 m/s) makes long routes take ~85 s of sim
+    # time; run the sim control loop at 100 Hz so wall time stays short.
+    cfg["navigation"]["control_hz"] = 100
     hw = SimHardware(cfg)
     ok = True
     for key, dest in sorted(cfg["destinations"].items()):
@@ -17,7 +21,7 @@ def main() -> int:
         nav = TourNavigator(cfg, hw, hw)
         t0 = time.monotonic()
         nav.start(key)
-        while nav._thread and nav._thread.is_alive() and time.monotonic() - t0 < 60:
+        while nav._thread and nav._thread.is_alive() and time.monotonic() - t0 < 120:
             time.sleep(0.05)
         if nav._thread and nav._thread.is_alive():
             nav.cancel("test timeout")

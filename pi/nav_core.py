@@ -92,6 +92,67 @@ def wheel_speed_from_pwm(pwm: float, side: str, robot: dict) -> float:
     return apply_deadband(pwm, db) * k
 
 
+def choose_straight_pairs(
+    robot: dict,
+    target_v: float,
+    reverse: bool = False,
+    duty_min: int = 125,
+    duty_max: int = 145,
+    tolerance: float = 0.06,
+) -> dict:
+    """Choose two ESP-representable duty pairs that dither to zero bias.
+
+    /drive?t=&r= can represent only same-parity left/right duties, so each
+    pair here has (dR-dL) even and encodes exactly via encode_drive_pair().
+    Pair A has vR-vL>0 and pair B vR-vL<0; time shares cancel the weighted
+    left/right velocity difference. Returns positive-duty magnitudes plus
+    signed velocities and shares; reverse callers negate the duties.
+    """
+    pairs: list[tuple] = []
+    sign = -1 if reverse else 1
+    for dL in range(max(1, duty_min), duty_max + 1):
+        for dR in range(max(1, duty_min), duty_max + 1):
+            if ((dR - dL) & 1) != 0:
+                continue  # not exactly representable through /drive t/r
+            # Use public signed model so reverse db/sign handling stays in one place.
+            vL = wheel_speed_from_pwm(sign * dL, "L", robot)
+            vR = wheel_speed_from_pwm(sign * dR, "R", robot)
+            avg = 0.5 * (vL + vR)
+            if abs(abs(avg) - target_v) > tolerance:
+                continue
+            diff = vR - vL
+            if diff == 0:
+                continue
+            rel = abs(diff) / max(abs(avg), 1e-9)
+            pairs.append((rel, dL, dR, vL, vR, avg, diff))
+    pos = sorted([p for p in pairs if p[6] > 0], key=lambda p: p[0])
+    neg = sorted([p for p in pairs if p[6] < 0], key=lambda p: p[0])
+    if not pos or not neg:
+        raise ValueError("no representable balancing pairs near target speed")
+    best = None
+    for a in pos:
+        for b in neg:
+            fa = (-b[6]) / (a[6] - b[6])
+            fb = 1.0 - fa
+            avg = fa * a[5] + fb * b[5]
+            # Minimise per-chunk curvature wiggle and speed error.
+            wiggle = fa * abs(a[6]) / max(abs(a[5]), 1e-9) + fb * abs(b[6]) / max(abs(b[5]), 1e-9)
+            cost = wiggle + 2.0 * abs(abs(avg) - target_v)
+            if best is None or cost < best[0]:
+                best = (cost, a, b, fa, fb, avg)
+    assert best is not None
+    _, a, b, fa, fb, avg = best
+    return {
+        "pair_a": (a[1], a[2]),
+        "pair_b": (b[1], b[2]),
+        "share_a": fa,
+        "share_b": fb,
+        "avg_speed_mps": avg,
+        "pair_a_speeds": (a[3], a[4]),
+        "pair_b_speeds": (b[3], b[4]),
+    }
+
+
 def front_body_point(pose: "Pose", robot: dict) -> Point:
     """Point on the rover's front body reference, ahead of the motor axle.
 

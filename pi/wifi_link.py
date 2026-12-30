@@ -23,6 +23,39 @@ from typing import Any
 DEFAULT_ESP_IP = "192.168.50.2"
 
 
+def encode_drive_pair(left: int, right: int) -> tuple[int, int]:
+    """Encode desired wheel duties as ESP /drive?t=&r= integers.
+
+    Firmware reconstructs mixL=t+r and mixR=t-r, so only same-parity
+    wheel pairs are representable exactly. Old rounding with round()
+    collapsed odd-difference pairs like (144,145) to (144,144), silently
+    erasing +/-1 PWM straight-line dither compensation. Same-parity
+    pairs encode exactly; odd-parity pairs pick the nearest same-parity
+    pair, preferring to preserve the sign of the requested L/R difference.
+    """
+    left = int(left)
+    right = int(right)
+    if not (-255 <= left <= 255 and -255 <= right <= 255):
+        raise ValueError("motor speeds must be in -255..255")
+    if ((left - right) & 1) == 0:
+        return (left + right) // 2, (left - right) // 2
+    want = right - left
+    best = None
+    for l, r in ((left - 1, right), (left + 1, right), (left, right - 1), (left, right + 1)):
+        if not (-255 <= l <= 255 and -255 <= r <= 255):
+            continue
+        got = r - l
+        diff_err = abs(got - want)
+        common_err = abs((l + r) - (left + right))
+        sign_ok = 0 if (got != 0 and (got > 0) == (want > 0)) else 1
+        key = (diff_err, sign_ok, common_err, abs(l) + abs(r))
+        if best is None or key < best[0]:
+            best = (key, (l + r) // 2, (l - r) // 2)
+    if best is None:
+        return (left + right) // 2, (left - right) // 2
+    return best[1], best[2]
+
+
 def probe_health(
     host: str = DEFAULT_ESP_IP, port: int = 80, timeout_s: float = 0.3
 ) -> dict[str, Any] | None:
@@ -135,10 +168,10 @@ class WifiRover:
             raise AssertionError("unreachable")
 
     def _send_drive(self, left: int, right: int) -> None:
-        # Firmware mixes: mixL = throttle + turn, mixR = throttle - turn,
-        # then peak-normalizes. Exact inverse for -255..255 wheel commands:
-        throttle = int(round((left + right) / 2.0))
-        turn = int(round((left - right) / 2.0))
+        # Firmware mixes: mixL = throttle + turn, mixR = throttle - turn.
+        # Same-parity pairs are exact; odd-parity pairs cannot be expressed
+        # via integer t/r and must not silently collapse to equal duty.
+        throttle, turn = encode_drive_pair(left, right)
         self._request(f"/drive?t={throttle}&r={turn}")
 
     def _keepalive_loop(self) -> None:

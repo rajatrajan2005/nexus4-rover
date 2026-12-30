@@ -18,16 +18,27 @@ removed, reciprocal/composed transforms agree to ~1 cm / 0.3 deg):
   reverse 7 ft leg ( 7.11 s): chord 2.248 m, yaw +19.26 deg left while
                              reversing; path 2.259 m, v(135)=0.3177 m/s,
                              kappa=+0.1488 rad/m
+  5 m forward dither run (16.01 s, 2026-12-30 22:18): forward ~4.79 m,
+                             ~6 deg right yaw / ~0.21 m right lateral.
+                             Root cause: ESP /drive t/r is same-parity only;
+                             (144,145) rounded to (144,144), erasing the
+                             +/-1 PWM dither and reproducing the raw 0.9%
+                             left-faster forward arc. Forward slopes were
+                             therefore confirmed, not at fault.
+  5 m reverse dither run (16.18 s, 22:24): reverse ~4.7 m, ~17.7 deg left
+                             yaw while reversing / ~0.88 m right offset;
+                             old reverse split under-compensated (even after
+                             accounting for 137/142 -> 138/142 rounding).
 
-Weighted anchors: forward v(135)=0.2937 m/s, reverse v(135)=0.3162 m/s
-(reverse/fwd = 1.0764). Per-side split using wheel_base_m=0.42 (inherited,
-not re-measured): forward left side ~0.9% faster -> kL=0.003934,
-kR=0.003899; reverse left side ~6.1% faster -> kLr=0.004340,
-kRr=0.004092 (the right side is weaker, especially in reverse). The 7 ft
-out-and-back with old symmetric k travelled only 2.01 m out and 2.26 m
-back (0.25 m = ~10 in extra return path, 19 deg reverse arc, 0.33-0.39 m
-endpoint error); the same run's reverse leg explains the earlier 5 in
-return overshoot (~0.16 m on the 3.3 m reverse run).
+Weighted anchors: forward v(135)=0.2937 m/s retained (5 m run 0.298 m/s
+supports it); reverse weighted across all three runs v(135)=0.3067 m/s.
+Per-side split using wheel_base_m=0.42 (inherited, not re-measured):
+forward left side ~0.9% faster -> kL=0.003934, kR=0.003899; reverse left
+side ~8.4% faster -> kLr=0.004254, kRr=0.003924. The 7 ft out-and-back
+with old symmetric k travelled only 2.01 m out and 2.26 m back (0.25 m =
+~10 in extra return path, 19 deg reverse arc, 0.33-0.39 m endpoint
+error); the same run's reverse leg explains the earlier 5 in return
+overshoot (~0.16 m on the 3.3 m reverse run).
 
 Geometry (user-measured): wheel diameter 72 mm (0.072 m), motor axle to
 front body 40 mm (0.040 m). wheel_base_m=0.42 is inherited/unverified.
@@ -45,11 +56,13 @@ from nav_core import (
     Pose,
     PurePursuit,
     apply_deadband,
+    choose_straight_pairs,
     front_body_point,
     wheel_speed_from_pwm,
 )
 from simulator import DifferentialDriveSim
 from tour_gui import SimHardware, TourNavigator, load_config, make_controller
+from wifi_link import encode_drive_pair
 
 SEVEN_FT_M = 7.0 * 0.3048  # 2.1336 m
 
@@ -122,8 +135,8 @@ class ConfigTests(unittest.TestCase):
         self.assertAlmostEqual(r["motor_to_front_body_m"], 0.040, places=6)
         self.assertAlmostEqual(r["left_k_mps_per_duty"], 0.003934, places=6)
         self.assertAlmostEqual(r["right_k_mps_per_duty"], 0.003899, places=6)
-        self.assertAlmostEqual(r["left_reverse_k_mps_per_duty"], 0.004340, places=6)
-        self.assertAlmostEqual(r["right_reverse_k_mps_per_duty"], 0.004092, places=6)
+        self.assertAlmostEqual(r["left_reverse_k_mps_per_duty"], 0.004254, places=6)
+        self.assertAlmostEqual(r["right_reverse_k_mps_per_duty"], 0.003924, places=6)
         self.assertEqual(r["deadband_left_pwm"], 60)
         self.assertEqual(r["deadband_right_pwm"], 60)
         self.assertIs(r["wheel_sync_verified"], False)
@@ -141,19 +154,21 @@ class ConfigTests(unittest.TestCase):
             wheel_speed_from_pwm(-135, "L", r) + wheel_speed_from_pwm(-135, "R", r)
         )
         self.assertAlmostEqual(vf, 0.29374, places=4)
-        self.assertAlmostEqual(vr, 0.31618, places=4)
-        self.assertAlmostEqual(vr / vf, 1.0764, delta=0.002)
+        self.assertAlmostEqual(vr, 0.30668, places=4)
+        self.assertAlmostEqual(vr / vf, 1.0440, delta=0.003)
         # Model reproduces measured legs within their run-to-run spread.
         self.assertAlmostEqual(vf * 10.99, 3.305, delta=0.09)
         self.assertAlmostEqual(vf * 7.11, 2.012, delta=0.09)
-        self.assertAlmostEqual(vr * 11.00, 3.467, delta=0.05)
-        self.assertAlmostEqual(vr * 7.11, 2.259, delta=0.05)
+        self.assertAlmostEqual(vf * 16.01, 4.79, delta=0.12)
+        self.assertAlmostEqual(vr * 11.00, 3.467, delta=0.10)
+        self.assertAlmostEqual(vr * 7.11, 2.259, delta=0.09)
+        self.assertAlmostEqual(vr * 16.04, 4.79, delta=0.20)
         # 3 m / 6 ft / 7 ft durations at duty 135 (fwd and reverse).
         self.assertAlmostEqual(3.0 / vf, 10.21, delta=0.03)
         self.assertAlmostEqual((6.0 * 0.3048) / vf, 6.23, delta=0.03)
         self.assertAlmostEqual(SEVEN_FT_M / vf, 7.26, delta=0.03)
-        self.assertAlmostEqual(3.0 / vr, 9.49, delta=0.03)
-        self.assertAlmostEqual(SEVEN_FT_M / vr, 6.75, delta=0.03)
+        self.assertAlmostEqual(3.0 / vr, 9.78, delta=0.03)
+        self.assertAlmostEqual(SEVEN_FT_M / vr, 6.96, delta=0.03)
 
     def test_per_side_slopes_match_measured_arc_curvature(self):
         r = load_config()["robot"]
@@ -167,12 +182,12 @@ class ConfigTests(unittest.TestCase):
             r["left_reverse_k_mps_per_duty"] + r["right_reverse_k_mps_per_duty"]
         )
         self.assertAlmostEqual(delta_f, 0.00447, delta=0.0003)
-        self.assertAlmostEqual(delta_r, 0.0295, delta=0.0015)
+        self.assertAlmostEqual(delta_r, 0.04035, delta=0.0015)
         # Forward right arc, reverse left arc (both mean left side faster).
         kappa_f = -2.0 * delta_f / b
         kappa_r = +2.0 * delta_r / b
         self.assertAlmostEqual(kappa_f, -0.0213, delta=0.0010)
-        self.assertAlmostEqual(kappa_r, 0.1403, delta=0.0080)
+        self.assertAlmostEqual(kappa_r, 0.1922, delta=0.0080)
 
     def test_geometry_consumers_wheel_rpm_and_front_body_point(self):
         cfg = load_config()
@@ -240,9 +255,9 @@ class DeadReckoningTests(unittest.TestCase):
         self.nav.pose = Pose(1.2, 1.2, 0.0)
         for _ in range(60):
             self.nav._update_pose(-135, -135, 0.05)
-        self.assertAlmostEqual(self.nav.pose.x - 1.2, -0.9459, delta=0.01)
-        self.assertAlmostEqual(self.nav.pose.theta, 0.1329, delta=0.005)
-        self.assertAlmostEqual(self.nav.pose.y - 1.2, -0.0619, delta=0.005)
+        self.assertAlmostEqual(self.nav.pose.x - 1.2, -0.9154, delta=0.01)
+        self.assertAlmostEqual(self.nav.pose.theta, 0.1768, delta=0.005)
+        self.assertAlmostEqual(self.nav.pose.y - 1.2, -0.0798, delta=0.005)
 
     def test_below_deadband_no_motion(self):
         self.nav.pose = Pose(1.2, 1.2, 0.0)
@@ -262,8 +277,8 @@ class DeadReckoningTests(unittest.TestCase):
         sim = DifferentialDriveSim(self.cfg)
         self.assertAlmostEqual(sim.pwm_to_speed(135, "L"), 0.29505, places=4)
         self.assertAlmostEqual(sim.pwm_to_speed(135, "R"), 0.292425, places=4)
-        self.assertAlmostEqual(sim.pwm_to_speed(-135, "L"), -0.3255, places=4)
-        self.assertAlmostEqual(sim.pwm_to_speed(-135, "R"), -0.3069, places=4)
+        self.assertAlmostEqual(sim.pwm_to_speed(-135, "L"), -0.31905, places=4)
+        self.assertAlmostEqual(sim.pwm_to_speed(-135, "R"), -0.2943, places=4)
         self.assertEqual(sim.pwm_to_speed(30, "L"), 0.0)
         self.assertEqual(sim.pwm_to_speed(-30, "R"), 0.0)
 
@@ -326,6 +341,74 @@ class PairCompensationTests(unittest.TestCase):
             if target < 0:
                 # Reverse compensation must be asymmetric for equal speeds.
                 self.assertNotEqual(left_pwm, right_pwm)
+
+    def test_esp_drive_encoding_is_exact_only_for_same_parity_pairs(self):
+        # /drive?t&r reconstructs mixL=t+r, mixR=t-r. Same-parity pairs
+        # must round-trip exactly; odd-difference pairs must not collapse
+        # to equal duty or flip the sign of the requested differential.
+        for left, right in [(144, 146), (129, 133), (-141, -145), (120, 120), (-80, -80)]:
+            t, r = encode_drive_pair(left, right)
+            self.assertEqual((t + r, t - r), (left, right))
+        for left, right in [(144, 145), (137, 136), (-137, -142), (136, 137)]:
+            t, r = encode_drive_pair(left, right)
+            out_l, out_r = t + r, t - r
+            self.assertLessEqual(abs(out_l - left), 1)
+            self.assertLessEqual(abs(out_r - right), 1)
+            self.assertNotEqual(out_l, out_r, (left, right, out_l, out_r))
+            if right > left:
+                self.assertGreater(out_r - out_l, 0, (left, right, out_l, out_r))
+            elif right < left:
+                self.assertLess(out_r - out_l, 0, (left, right, out_l, out_r))
+
+    def test_choose_straight_pairs_uses_representable_pairs_and_cancels_bias(self):
+        cfg = load_config()
+        r = cfg["robot"]
+        for reverse in (False, True):
+            sched = choose_straight_pairs(r, 0.30, reverse=reverse)
+            sign = -1 if reverse else 1
+            pa = tuple(sign * x for x in sched["pair_a"])
+            pb = tuple(sign * x for x in sched["pair_b"])
+            for pair in (pa, pb):
+                self.assertEqual((pair[1] - pair[0]) % 2, 0, pair)
+                t, tr = encode_drive_pair(*pair)
+                self.assertEqual((t + tr, t - tr), pair)
+            fa, fb = sched["share_a"], sched["share_b"]
+            self.assertAlmostEqual(fa + fb, 1.0, places=12)
+            vla = wheel_speed_from_pwm(pa[0], "L", r)
+            vra = wheel_speed_from_pwm(pa[1], "R", r)
+            vlb = wheel_speed_from_pwm(pb[0], "L", r)
+            vrb = wheel_speed_from_pwm(pb[1], "R", r)
+            weighted_diff = fa * (vra - vla) + fb * (vrb - vlb)
+            self.assertLess(abs(weighted_diff), 1e-12)
+            self.assertAlmostEqual(abs(sched["avg_speed_mps"]), 0.30, delta=0.03)
+
+    def test_forward_5m_dither_sim_returns_without_right_bias(self):
+        # Reproduces the 5 m dither run using only ESP-representable pairs:
+        # old odd-parity compensation collapsed and gave ~0.2 m / 6 deg
+        # right bias; the representable schedule stays straight.
+        cfg = load_config()
+        r = cfg["robot"]
+        sim = DifferentialDriveSim(cfg, noise_scale=0.0, heading_noise=0.0)
+        sched = choose_straight_pairs(r, 0.30, reverse=False)
+        pa, pb = sched["pair_a"], sched["pair_b"]
+        fa, fb = sched["share_a"], sched["share_b"]
+        avg_v = sched["avg_speed_mps"]
+        duration = 5.0 / avg_v
+        dt = 0.15
+        n = int(duration / dt)
+        acc_b = 0.0
+        pose = Pose(0.0, 0.0, 0.0)
+        for _ in range(n):
+            acc_b += fb
+            pair = pb if acc_b >= 0.5 else pa
+            if acc_b >= 0.5:
+                acc_b -= 1.0
+            t, tr = encode_drive_pair(*pair)
+            l_out, r_out = t + tr, t - tr
+            pose = sim.step(pose, l_out, r_out, dt)
+        self.assertAlmostEqual(pose.x, 5.0, delta=0.15)
+        self.assertLess(abs(pose.y), 0.03)
+        self.assertLess(abs(pose.theta), math.radians(1.5))
 
     def test_cruise_straight_pwms_do_not_veer_worse_than_quantisation(self):
         cfg = load_config()

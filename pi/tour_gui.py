@@ -33,7 +33,7 @@ except ImportError:
 from typing import Any
 
 import nav_core
-from lidar_c1 import RPLidarC1, find_lidar_port
+from lidar_c1 import RPLidarC1, find_lidar_port, open_lidar
 from nav_core import LidarScan, OccupancyGrid, Pose, PurePursuit, apply_deadband, astar, match_pose
 from wifi_link import DEFAULT_ESP_IP, WifiRover
 
@@ -277,6 +277,7 @@ class TourNavigator:
         self._cancel = threading.Event()
         self._run_gen = 0  # bumped by cancel(); a superseded _run thread checks it and exits
         self._lock = threading.Lock()
+        self._cmd_lock = threading.RLock()  # serializes drive commands vs cancel/start
         self._total_dist = 0.0
         self._scan_match_cfg: dict[str, Any] = parse_scan_match_cfg(cfg)
         self._last_match_t = 0.0
@@ -309,19 +310,27 @@ class TourNavigator:
             return gen == self._run_gen
 
     def cancel(self, message: str = "Stopped") -> None:
+        with self._cmd_lock:
+            with self._lock:
+                self._run_gen += 1  # supersede any live _run thread, even if start() clears _cancel
+            self._cancel.set()
+            try:
+                self.rover.stop()
+            except Exception:
+                pass
+            with self._lock:
+                self.status["state"] = "IDLE"
+                self.status["detail"] = message
+                self.status["destination"] = ""
+                self.status["dist_remaining"] = None
+                self.status["progress"] = None
+
+    def _status_if_current(self, gen: int | None, **updates: Any) -> bool:
         with self._lock:
-            self._run_gen += 1  # supersede any live _run thread, even if start() clears _cancel
-        self._cancel.set()
-        try:
-            self.rover.stop()
-        except Exception:
-            pass
-        with self._lock:
-            self.status["state"] = "IDLE"
-            self.status["detail"] = message
-            self.status["destination"] = ""
-            self.status["dist_remaining"] = None
-            self.status["progress"] = None
+            if gen is not None and gen != self._run_gen:
+                return False
+            self.status.update(updates)
+            return True
 
     def reset_pose(self) -> None:
         sp = self.cfg["start_pose"]
@@ -342,26 +351,29 @@ class TourNavigator:
         return min(1.0, max(0.0, 1.0 - dist_remaining / total))
 
     def start(self, dest_key: str) -> None:
-        dest = self.cfg["destinations"][dest_key]
-        goal = (float(dest["x"]), float(dest["y"]))
-        self.cancel("")
-        self._cancel.clear()
-        with self._lock:
-            gen = self._run_gen
-            total = math.hypot(goal[0] - self.pose.x, goal[1] - self.pose.y)
-            self._total_dist = total
-            self.status.update(
-                state="DRIVING",
-                destination=f"{dest_key}. {dest['name']}",
-                detail="Planning route ...",
-                elapsed=0.0,
-                dist_remaining=total,
-                progress=0.0,
+        # Serialize the whole cancel/clear/spawn sequence: two concurrent
+        # starts (e.g. double-tap on the web UI) must not share one generation.
+        with self._cmd_lock:
+            dest = self.cfg["destinations"][dest_key]
+            goal = (float(dest["x"]), float(dest["y"]))
+            self.cancel("")
+            self._cancel.clear()
+            with self._lock:
+                gen = self._run_gen
+                total = math.hypot(goal[0] - self.pose.x, goal[1] - self.pose.y)
+                self._total_dist = total
+                self.status.update(
+                    state="DRIVING",
+                    destination=f"{dest_key}. {dest['name']}",
+                    detail="Planning route ...",
+                    elapsed=0.0,
+                    dist_remaining=total,
+                    progress=0.0,
+                )
+            self._thread = threading.Thread(
+                target=self._run, args=(dest_key, gen), name=f"tour-{dest_key}", daemon=True
             )
-        self._thread = threading.Thread(
-            target=self._run, args=(dest_key, gen), name=f"tour-{dest_key}", daemon=True
-        )
-        self._thread.start()
+            self._thread.start()
 
     def _update_pose(self, left: int, right: int, dt: float) -> None:
         r = self.cfg["robot"]
@@ -379,7 +391,8 @@ class TourNavigator:
         self.pose.x = min(max(self.pose.x, 0.0), g["width_m"])
         self.pose.y = min(max(self.pose.y, 0.0), g["height_m"])
 
-    def _maybe_scan_match(self, scan: LidarScan, now: float | None = None) -> bool:
+    def _maybe_scan_match(self, scan: LidarScan, now: float | None = None,
+                          gen: int | None = None) -> bool:
         """Correct self.pose from scan matching; True iff a correction applied.
 
         Runs on the _run thread only (same as _update_pose); status writes
@@ -415,8 +428,12 @@ class TourNavigator:
             return False
         if info is None:
             return False
+        if gen is not None and not self._is_current_run(gen):
+            return False
         self.pose = corrected
         with self._lock:
+            if gen is not None and gen != self._run_gen:
+                return False
             self.status["loc_score"] = info["score_after"]
             self.status["loc_correction"] = (info["dx"], info["dy"], info["dtheta"])
             self.status["pose"] = (self.pose.x, self.pose.y, self.pose.theta)
@@ -477,10 +494,14 @@ class TourNavigator:
                 self._finish(
                     "error",
                     "Wheel sync not verified - run wheel_sync_test.py lifted first",
+                    gen,
                 )
                 return
             if hasattr(self.rover, "clear_estop"):
-                self.rover.clear_estop()
+                with self._cmd_lock:
+                    if not self._is_current_run(gen):
+                        return
+                    self.rover.clear_estop()
 
             while not self._cancel.is_set() and self._is_current_run(gen):
                 t0 = time.monotonic()
@@ -492,7 +513,9 @@ class TourNavigator:
                     return
 
                 scan = self.lidar.latest_scan()
-                self._maybe_scan_match(scan)
+                self._maybe_scan_match(scan, gen=gen)
+                if not self._is_current_run(gen):
+                    return
                 npts = len(scan.readings) if hasattr(scan, "readings") else 0
                 self.grid = self._tick_grid(self.pose, scan, max_range)
 
@@ -511,45 +534,53 @@ class TourNavigator:
 
                 path = astar(self.grid, (self.pose.x, self.pose.y), goal)
                 if not path:
-                    with self._lock:
-                        self.status.update(
+                    with self._cmd_lock:
+                        if not self._is_current_run(gen):
+                            return
+                        self.rover.stop()
+                        self._status_if_current(
+                            gen,
                             state="BLOCKED",
                             detail="No route — waiting for clearance",
                             dist_remaining=dist_goal,
                             progress=self._progress_for(dist_goal),
+                            elapsed=elapsed,
                         )
-                        self.status["elapsed"] = elapsed
-                    self.rover.stop()
                     time.sleep(0.3)
                     continue
 
                 left, right, ctrl_status = self.controller.compute(self.pose, path, scan)
                 if ctrl_status == "blocked":
-                    self.rover.stop()
-                    with self._lock:
-                        self.status.update(
+                    with self._cmd_lock:
+                        if not self._is_current_run(gen):
+                            return
+                        self.rover.stop()
+                        self._status_if_current(
+                            gen,
                             state="AVOID",
                             detail="Obstacle ahead — waiting/replanning",
                             dist_remaining=dist_goal,
                             progress=self._progress_for(dist_goal),
+                            elapsed=elapsed,
                         )
-                        self.status["elapsed"] = elapsed
                 elif ctrl_status == "arrived":
                     self._finish("arrived", f"Arrived at {dest['name']} in {elapsed:.1f}s", gen)
                     return
                 else:
-                    if not self._is_current_run(gen):
-                        return  # superseded mid-tick; the new run owns the rover
-                    if isinstance(self.rover, SimHardware):
-                        self.rover.set_motors(left, right, dt)
-                    else:
-                        self.rover.set_motors(left, right)
-                    if isinstance(self.rover, SimHardware):
-                        self.pose = self.rover.pose.copy()
-                    else:
-                        self._update_pose(left, right, dt)
-                    with self._lock:
-                        self.status.update(
+                    # Hold _cmd_lock across the generation check + command +
+                    # pose update so cancel()/start() cannot slip a stop in
+                    # before this command and leave it latched in keepalive.
+                    with self._cmd_lock:
+                        if not self._is_current_run(gen):
+                            return
+                        if isinstance(self.rover, SimHardware):
+                            self.rover.set_motors(left, right, dt)
+                            self.pose = self.rover.pose.copy()
+                        else:
+                            self.rover.set_motors(left, right)
+                            self._update_pose(left, right, dt)
+                        self._status_if_current(
+                            gen,
                             state="DRIVING",
                             detail=f"En route · {dist_goal:.1f} m remaining · {left},{right}",
                             elapsed=elapsed,
@@ -557,30 +588,37 @@ class TourNavigator:
                             progress=self._progress_for(dist_goal),
                         )
 
-                with self._lock:
-                    self.status["lidar_pts"] = npts
-                    self.status["link"] = link
-                    self.status["pose"] = (self.pose.x, self.pose.y, self.pose.theta)
+                if not self._status_if_current(
+                    gen,
+                    lidar_pts=npts,
+                    link=link,
+                    pose=(self.pose.x, self.pose.y, self.pose.theta),
+                ):
+                    return
 
                 time.sleep(max(0.0, period - (time.monotonic() - t0)))
         except Exception as exc:
             self._finish("error", f"Navigation error: {exc}", gen)
         finally:
             # A superseded run must not stop the rover out from under its replacement.
-            if self._is_current_run(gen):
-                try:
-                    self.rover.stop()
-                except Exception:
-                    pass
+            with self._cmd_lock:
+                if self._is_current_run(gen):
+                    try:
+                        self.rover.stop()
+                    except Exception:
+                        pass
 
     def _finish(self, state: str, detail: str, gen: int | None = None) -> None:
-        if gen is not None and not self._is_current_run(gen):
-            return
-        try:
-            self.rover.stop()
-        except Exception:
-            pass
+        with self._cmd_lock:
+            if gen is not None and not self._is_current_run(gen):
+                return
+            try:
+                self.rover.stop()
+            except Exception:
+                pass
         with self._lock:
+            if gen is not None and gen != self._run_gen:
+                return
             if state == "arrived":
                 dist_remaining: float | None = 0.0
                 progress: float | None = 1.0
@@ -675,21 +713,20 @@ class TourApp:
 
     def choose(self, key: str) -> None:
         name = self.cfg["destinations"][key]["name"]
-        if hasattr(self.nav.rover, "estop"):
-            try:
-                self.nav.rover.clear_estop()
-            except Exception:
-                pass
+        # TourNavigator._run clears the ESP32 estop latch itself, under the
+        # same lock/generation guard that owns drive commands.
         self.nav.start(key)
         self.status_var.set(f"DRIVING · {key}. {name}")
 
     def estop(self) -> None:
+        # Cancel first so an in-flight run cannot clear the estop latch after
+        # this call; then latch the ESP32 emergency stop.
+        self.nav.cancel("EMERGENCY STOP — press a destination to resume")
         try:
             if hasattr(self.nav.rover, "estop"):
                 self.nav.rover.estop()
         except Exception as exc:
             self.status_var.set(f"E-STOP (ESP32 unreachable: {exc})")
-        self.nav.cancel("EMERGENCY STOP — press a destination to resume")
         self.status_var.set("E-STOP · Motors disabled")
 
     def refresh(self) -> None:
@@ -727,6 +764,14 @@ def main() -> None:
             print(f"{k}. {v['name']}  ({v['x']}, {v['y']})")
         return
 
+    if tk is None:
+        raise SystemExit(
+            "Tkinter is not installed (Pi OS Lite has no desktop). "
+            "Use 'python3 tour_web.py' (touchscreen in any browser) or "
+            "'python3 tour_lite.py' (SSH terminal menu). "
+            "To use Tkinter anyway: sudo apt install python3-tk xserver-xorg"
+        )
+
     if args.simulate:
         print("SIMULATE mode: synthetic LiDAR + kinematics")
         hw = SimHardware(cfg)
@@ -737,15 +782,7 @@ def main() -> None:
         rover = WifiRover(host=args.host)
         port = args.lidar_port or find_lidar_port() or "/dev/ttyUSB0"
         print(f"Starting RPLidar C1 on {port} @ 460800 baud ...")
-        lidar = RPLidarC1(port)
-
-    if tk is None:
-        raise SystemExit(
-            "Tkinter is not installed (Pi OS Lite has no desktop). "
-            "Use 'python3 tour_web.py' (touchscreen in any browser) or "
-            "'python3 tour_lite.py' (SSH terminal menu). "
-            "To use Tkinter anyway: sudo apt install python3-tk xserver-xorg"
-        )
+        lidar = open_lidar(port)
 
     nav = TourNavigator(cfg, rover, lidar)
     root = tk.Tk()

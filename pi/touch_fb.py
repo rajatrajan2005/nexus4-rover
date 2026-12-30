@@ -36,7 +36,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from lidar_c1 import RPLidarC1, find_lidar_port
+from lidar_c1 import RPLidarC1, find_lidar_port, open_lidar
 from nav_core import LidarScan
 from tour_gui import SimHardware, TourNavigator, load_config
 from wifi_link import DEFAULT_ESP_IP, WifiRover, probe_health
@@ -715,6 +715,9 @@ class TouchMenu:
         self._cursor_t = 0.0
         self._draw_lock = threading.RLock()
         self._go_pending = False
+        self._go_lock = threading.RLock()  # serializes go completion vs estop/switch
+        self._go_epoch = 0  # bumped by estop/wifi/ap/power/debug to cancel pending go
+        self._go_seq = 0
         self._esp_health: dict[str, Any] | None = None
         self._esp_probe_t = 0.0
         self._esp_probe_inflight = False
@@ -1224,10 +1227,11 @@ class TouchMenu:
         rover = getattr(self.nav, "rover", None)
         if isinstance(rover, SimHardware):
             return None
+        host = getattr(rover, "host", DEFAULT_ESP_IP) or DEFAULT_ESP_IP
         fn = getattr(rover, "probe_health", None)
         if callable(fn):
             try:
-                result = fn(DEFAULT_ESP_IP)
+                result = fn(host)
             except TypeError:
                 try:
                     result = fn()
@@ -1237,7 +1241,7 @@ class TouchMenu:
                 return None
             return result if isinstance(result, dict) else None
         try:
-            return probe_health(DEFAULT_ESP_IP)
+            return probe_health(host)
         except Exception:
             return None
 
@@ -2235,7 +2239,9 @@ class TouchMenu:
             now = time.monotonic()
             if now < getattr(self, "_power_confirm_until", 0):
                 self._notice = "POWERING OFF..."
-                self.nav.cancel("Powering off")
+                with self._go_lock:
+                    self._go_epoch = getattr(self, "_go_epoch", 0) + 1
+                    self.nav.cancel("Powering off")
 
                 def _do_poweroff() -> None:
                     try:
@@ -2248,6 +2254,12 @@ class TouchMenu:
                 self._power_confirm_until = now + 5.0
                 self._notice = "Tap POWER again within 5s to shut down"
         elif action == "estop":
+            # Cancel pending go/drive first, then latch /estop in background:
+            # an in-flight start can never clear the latch after this point.
+            with self._go_lock:
+                self._go_epoch = getattr(self, "_go_epoch", 0) + 1
+                self.nav.cancel("EMERGENCY STOP - tap a destination to resume")
+
             def _do_estop() -> None:
                 try:
                     if hasattr(rover, "estop"):
@@ -2256,7 +2268,6 @@ class TouchMenu:
                     pass
 
             threading.Thread(target=_do_estop, name="estop", daemon=True).start()
-            self.nav.cancel("EMERGENCY STOP - tap a destination to resume")
         elif action.startswith("go:"):
             if getattr(self, "_go_pending", False):
                 return
@@ -2265,6 +2276,9 @@ class TouchMenu:
                 name = self.cfg["destinations"][key]["name"]
             except Exception:
                 name = key
+            self._go_seq = getattr(self, "_go_seq", 0) + 1
+            go_seq = self._go_seq
+            go_epoch = getattr(self, "_go_epoch", 0)
             self._go_pending = True
             try:
                 with self.nav._lock:
@@ -2289,39 +2303,49 @@ class TouchMenu:
                                   "ESP AP OFF - turn ESP AP ON")
                 try:
                     online = self._rover_online(rover)
-                    if online:
-                        self.nav.start(key)
-                    else:
-                        with self.nav._lock:
-                            self.nav.status.update(
-                                state="ERROR",
-                                destination=f"{key}. {name}",
-                                detail=err_detail,
-                            )
+                    with self._go_lock:
+                        if (self._go_epoch != go_epoch
+                                or self._go_seq != go_seq):
+                            return  # estop/wi-fi switch/power superseded this go
+                        if online:
+                            self.nav.start(key)
+                        else:
+                            with self.nav._lock:
+                                self.nav.status.update(
+                                    state="ERROR",
+                                    destination=f"{key}. {name}",
+                                    detail=err_detail,
+                                )
                 except Exception:
-                    try:
-                        with self.nav._lock:
-                            self.nav.status.update(
-                                state="ERROR",
-                                destination=f"{key}. {name}",
-                                detail=err_detail,
-                            )
-                    except Exception:
-                        pass
+                    with self._go_lock:
+                        if (self._go_epoch == go_epoch
+                                and self._go_seq == go_seq):
+                            try:
+                                with self.nav._lock:
+                                    self.nav.status.update(
+                                        state="ERROR",
+                                        destination=f"{key}. {name}",
+                                        detail=err_detail,
+                                    )
+                            except Exception:
+                                pass
                 finally:
-                    self._go_pending = False
+                    if self._go_seq == go_seq:
+                        self._go_pending = False
 
             threading.Thread(target=_go_work, name="go-probe", daemon=True).start()
         elif action == "wifi":
-            if self._net_busy:
-                self.draw()
-                return
-            try:
-                snap_state = str(self.nav.snapshot().get("state", "")).strip().upper()
-            except Exception:
-                snap_state = ""
-            if snap_state in ("DRIVING", "BLOCKED", "AVOID"):
-                self.nav.cancel("Switching to LAN Wi-Fi")
+            with self._go_lock:
+                self._go_epoch = getattr(self, "_go_epoch", 0) + 1
+                if self._net_busy:
+                    self.draw()
+                    return
+                try:
+                    snap_state = str(self.nav.snapshot().get("state", "")).strip().upper()
+                except Exception:
+                    snap_state = ""
+                if snap_state in ("DRIVING", "BLOCKED", "AVOID"):
+                    self.nav.cancel("Switching to LAN Wi-Fi")
             self.open_network_screen(scan=False)
             self.net_scanning = True
             self.net_status = "Scanning Wi-Fi networks..."
@@ -2343,10 +2367,12 @@ class TouchMenu:
             self._net_busy = True
             self._bg(do_off)
         elif action == "debug":
-            try:
-                dbg_state = str(self.nav.snapshot().get("state", "")).strip().upper()
-            except Exception:
-                dbg_state = ""
+            with self._go_lock:
+                self._go_epoch = getattr(self, "_go_epoch", 0) + 1
+                try:
+                    dbg_state = str(self.nav.snapshot().get("state", "")).strip().upper()
+                except Exception:
+                    dbg_state = ""
             if dbg_state in ("DRIVING", "BLOCKED", "AVOID"):
                 self._notice = "DEBUG blocked - rover driving"
                 self.draw()
@@ -2375,9 +2401,11 @@ class TouchMenu:
                 return
             self._start_scan()
         elif action == "ap_on":
-            if self._net_busy:
-                return
-            self.nav.cancel("Enabling ESP AP")
+            with self._go_lock:
+                self._go_epoch = getattr(self, "_go_epoch", 0) + 1
+                if self._net_busy:
+                    return
+                self.nav.cancel("Enabling ESP AP")
             self.net_status = "Starting ESP AP (NEXUS-4-PI)..."
 
             def do_ap() -> None:
@@ -2535,8 +2563,7 @@ def main() -> None:
         try:
             if port is None:
                 raise RuntimeError("no LiDAR adapter found (ESP32-only USB serial is not a LiDAR)")
-            lidar = RPLidarC1(port)
-            lidar.start()
+            lidar = open_lidar(port)
         except Exception as exc:
             print(f"WARNING: RPLidar C1 not ready on {port} ({exc}); showing menu without scans")
             lidar = NullLidar()

@@ -140,15 +140,22 @@ class RPLidarC1:
         buf = self._buf
         for i in range(len(buf) - 1):
             if buf[i] == 0xA5 and buf[i + 1] == 0x5A:
+                if len(buf) < i + DESCRIPTOR_LEN:
+                    if i:
+                        del buf[:i]
+                    return  # descriptor split across reads; wait for the rest
                 del buf[: i + DESCRIPTOR_LEN]
                 self._starting = False
                 return
             # Normal-node sync checks (official SDK): b0 C field 01/10 and b1 check bit 1
-            if i + 1 < len(buf) and (buf[i] & 0x03) in (1, 2) and (buf[i + 1] & 1):
+            if (buf[i] & 0x03) in (1, 2) and (buf[i + 1] & 1):
                 del buf[:i]
                 self._starting = False
                 return
-        buf.clear()
+        if buf and buf[-1] == 0xA5:
+            del buf[:-1]  # keep a trailing sync byte that may pair with next read
+        else:
+            buf.clear()
 
     def _read_loop(self) -> None:
         while self._running:
@@ -210,6 +217,24 @@ class RPLidarC1:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.stop()
+
+
+def open_lidar(port: str, **kwargs: object) -> RPLidarC1:
+    """Construct and start the C1 reader, closing the serial port on failure.
+
+    Every hardware UI must use this (or RPLidarC1.start()) before calling
+    latest_scan(): an unstarted driver returns an empty scan forever.
+    """
+    lidar = RPLidarC1(port, **kwargs)
+    try:
+        lidar.start()
+    except Exception:
+        try:
+            lidar.stop()
+        except Exception:
+            pass
+        raise
+    return lidar
 
 
 def find_lidar_port() -> str | None:

@@ -27,7 +27,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from lidar_c1 import RPLidarC1, find_lidar_port
+from lidar_c1 import RPLidarC1, find_lidar_port, open_lidar
 from tour_gui import SimHardware, TourNavigator, load_config
 from wifi_link import DEFAULT_ESP_IP, WifiRover
 
@@ -150,23 +150,22 @@ class TourHandler(BaseHTTPRequestHandler):
             if op == "go":
                 dest = (q.get("dest") or [""])[0]
                 if dest in cfg["destinations"]:
-                    if hasattr(nav.rover, "clear_estop"):
-                        try:
-                            nav.rover.clear_estop()
-                        except Exception:
-                            pass
+                    # TourNavigator._run clears the estop latch under its own
+                    # command-lock/generation guard.
                     nav.start(dest)
                     self._send(b"ok", "text/plain")
                 else:
                     self._send(b"bad destination", "text/plain", 400)
             elif op == "estop":
+                # Cancel navigation even if the HTTP estop request fails, and
+                # do it before /estop so an in-flight start cannot clear it.
+                nav.cancel("EMERGENCY STOP - press a destination to resume")
                 try:
                     if hasattr(nav.rover, "estop"):
                         nav.rover.estop()
                 except Exception as exc:
                     self._send(str(exc).encode(), "text/plain", 502)
                     return
-                nav.cancel("EMERGENCY STOP - press a destination to resume")
                 self._send(b"ok", "text/plain")
             elif op == "stop":
                 nav.cancel("Stopped")
@@ -222,7 +221,7 @@ def main() -> None:
         rover = WifiRover(host=args.host)
         port = args.lidar_port or find_lidar_port() or "/dev/ttyUSB0"
         print(f"Starting RPLidar C1 on {port} @ 460800 baud ...")
-        lidar = RPLidarC1(port)
+        lidar = open_lidar(port)
 
     nav = TourNavigator(cfg, rover, lidar)
     srv = TourWebServer((args.bind, args.port), nav, cfg)

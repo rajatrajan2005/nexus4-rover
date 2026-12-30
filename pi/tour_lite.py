@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import time
 
-from lidar_c1 import RPLidarC1, find_lidar_port
+from lidar_c1 import RPLidarC1, find_lidar_port, open_lidar
 from tour_gui import SimHardware, TourNavigator, load_config
 from wifi_link import DEFAULT_ESP_IP, WifiRover
 
@@ -42,7 +42,7 @@ def main() -> None:
     else:
         rover = WifiRover(host=args.host)
         port = args.lidar_port or find_lidar_port() or "/dev/ttyUSB0"
-        lidar = RPLidarC1(port)
+        lidar = open_lidar(port)
 
     nav = TourNavigator(cfg, rover, lidar)
     try:
@@ -55,22 +55,19 @@ def main() -> None:
             print("-" * 56)
             choice = input("  Select 1-4, [s]top, [e]-stop, [r]eset pose, [q]uit: ").strip().lower()
             if choice in cfg["destinations"]:
-                if hasattr(rover, "clear_estop"):
-                    try:
-                        rover.clear_estop()
-                    except Exception:
-                        pass
+                # TourNavigator._run clears the estop latch under its own
+                # command-lock/generation guard.
                 nav.start(choice)
                 wait_arrival(nav)
             elif choice in ("s", "stop"):
                 nav.cancel("Stopped")
             elif choice in ("e", "estop"):
+                nav.cancel("EMERGENCY STOP")
                 try:
                     if hasattr(rover, "estop"):
                         rover.estop()
                 except Exception as exc:
                     print("  E-STOP warning:", exc)
-                nav.cancel("EMERGENCY STOP")
             elif choice in ("r", "reset"):
                 nav.reset_pose()
             elif choice in ("q", "quit", ""):

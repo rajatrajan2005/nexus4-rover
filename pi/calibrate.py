@@ -52,6 +52,40 @@ def update_pose(pose: Pose, left: int, right: int, dt: float, cfg: dict) -> None
     pose.theta += omega * dt
 
 
+class ManualOdometry:
+    """Integrate the currently commanded wheels over wall-clock time.
+
+    The interactive loop blocks on stdin between key events, while WifiRover's
+    keepalive keeps the last command alive. Advancing only when a key arrives
+    loses all motion after the final direction key (and caps long holds), so
+    every event -- including STOP, record and quit -- first integrates the
+    previous command up to that instant.
+    """
+
+    def __init__(self, pose: Pose, cfg: dict):
+        self.pose = pose
+        self.cfg = cfg
+        self.active: tuple[int, int] = (0, 0)
+        self._last_t: float | None = None
+
+    def tick(self, now: float) -> None:
+        if self._last_t is None:
+            self._last_t = now
+            return
+        dt = max(0.0, now - self._last_t)
+        self._last_t = now
+        if dt > 0.0 and (self.active[0] != 0 or self.active[1] != 0):
+            update_pose(self.pose, self.active[0], self.active[1], dt, self.cfg)
+
+    def set_command(self, left: int, right: int, now: float) -> None:
+        self.tick(now)
+        self.active = (left, right)
+
+    def stop(self, now: float) -> None:
+        self.tick(now)
+        self.active = (0, 0)
+
+
 def record(key: str, pose: Pose) -> None:
     cfg = load_config()
     if key not in cfg["destinations"]:
@@ -81,6 +115,7 @@ def main() -> None:
 
     rover = WifiRover(host=args.host)
     pose = Pose(**cfg["start_pose"])
+    odo = ManualOdometry(pose, cfg)
     print(f"Connected to {args.host}: {rover.health()}")
     print("WASD / arrows to drive, Space stop, 1-4 record waypoint, Q quit")
 
@@ -89,21 +124,20 @@ def main() -> None:
 
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
-    last_t = time.monotonic()
     try:
         tty.setraw(fd)
         while True:
             ch = sys.stdin.read(1).lower()
             now = time.monotonic()
-            dt = min(now - last_t, 0.3)
-            last_t = now
+            odo.tick(now)
             if ch in ("q", "\x03"):
                 break
             if ch in ("1", "2", "3", "4"):
-                record(ch, pose)
+                record(ch, odo.pose)
                 continue
             if ch == " ":
                 rover.stop()
+                odo.stop(now)
                 continue
             names = {"w": "up", "s": "down", "a": "left", "d": "right",
                      "\x1b": "arrow", "[": "arrow"}
@@ -115,8 +149,8 @@ def main() -> None:
                 lr = drive_key(rover, ch, args.speed)
                 if lr != (0, 0):
                     rover.set_motors(*lr)
-                    update_pose(pose, *lr, dt, cfg)
-                    print(f"\r({pose.x:.2f}, {pose.y:.2f}, {math.degrees(pose.theta):.0f}°)  ", end="", flush=True)
+                    odo.set_command(*lr, now)
+                    print(f"\r({odo.pose.x:.2f}, {odo.pose.y:.2f}, {math.degrees(odo.pose.theta):.0f}°)  ", end="", flush=True)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         rover.stop()

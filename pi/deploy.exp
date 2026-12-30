@@ -20,10 +20,20 @@ expect {
     -re "yes/no" { send "yes\r"; exp_continue }
     eof
 }
+set ssh_status [lindex [wait] 3]
+if {$ssh_status != 0} {
+    puts stderr "ERROR: ssh to $host failed (exit $ssh_status); nothing copied"
+    exit 1
+}
 spawn scp -r -o StrictHostKeyChecking=no "$src/." "nexuspi@$host:~/nexus4/pi/"
 expect {
     -re "(?i)password:" { send "$pass\r"; exp_continue }
     -re "yes/no" { send "yes\r"; exp_continue }
     eof
+}
+set scp_status [lindex [wait] 3]
+if {$scp_status != 0} {
+    puts stderr "ERROR: scp to $host failed (exit $scp_status)"
+    exit 1
 }
 puts "Deployed to nexuspi@$host:~/nexus4/pi"

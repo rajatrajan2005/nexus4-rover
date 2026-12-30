@@ -59,8 +59,9 @@ def current_ssid() -> str:
     if ok:
         for line in out.splitlines():
             # nmcli marks the active network with '*' (older versions: 'yes')
-            if line.startswith(("*:", "yes:")):
-                return line.split(":", 1)[1]
+            fields = _split_nmcli(line)
+            if len(fields) >= 2 and fields[0].strip().lower() in ("*", "yes"):
+                return fields[1]
     return ""
 
 

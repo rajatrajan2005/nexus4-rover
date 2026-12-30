@@ -605,7 +605,11 @@ class PurePursuit:
         if k <= 0:
             return 0
         scaled = db + abs(linear_mps) / k
-        return int(clamp(round(scaled), -self.max_pwm, self.max_pwm) * (1 if linear_mps > 0 else -1))
+        # A nonzero speed must land strictly outside the deadband: rounding
+        # db + tiny_v/k can equal db, which apply_deadband() maps back to 0.
+        duty = max(int(round(scaled)), int(db) + 1)
+        duty = int(clamp(duty, 0, self.max_pwm))
+        return duty if linear_mps > 0 else -duty
 
     def _find_lookahead_point(self, pose: Pose, path: Sequence[Point]) -> Optional[Point]:
         if not path:

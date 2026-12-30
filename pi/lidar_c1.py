@@ -225,6 +225,11 @@ def find_lidar_port() -> str | None:
     for p in ports:
         if "cp2102n" in (p.description or "").lower():
             return p.device
+    # A plain CP2102 (non-N) present with no CP2102N means the LiDAR is
+    # unplugged and the ESP32 is what's on USB — never grab it as a LiDAR.
+    if any("cp2102" in (p.description or "").lower() and "cp2102n" not in (p.description or "").lower()
+           for p in ports):
+        return None
     for p in ports:
         vid = f"{p.vid:04x}" if p.vid is not None else "????"
         pid = f"{p.pid:04x}" if p.pid is not None else "????"

@@ -347,6 +347,13 @@ class Framebuffer:
 
     def __init__(self, path: str = "/dev/fb0",
                  width: int | None = None, height: int | None = None):
+        # The panel may enumerate a few seconds after boot (or after a
+        # replug): wait briefly instead of dying instantly, which turns
+        # a slow display into a systemd crash-restart loop.
+        for _ in range(40):
+            if os.path.exists(path):
+                break
+            time.sleep(0.5)
         self.fd = os.open(path, os.O_RDWR)
         vbuf = bytearray(128)
         fbuf = bytearray(128)
@@ -2524,8 +2531,10 @@ def main() -> None:
     else:
         rover = WifiRover(host=args.host)
         threading.Thread(target=rover.probe, name="esp-probe", daemon=True).start()
-        port = args.lidar_port or find_lidar_port() or "/dev/ttyUSB0"
+        port = args.lidar_port or find_lidar_port()
         try:
+            if port is None:
+                raise RuntimeError("no LiDAR adapter found (ESP32-only USB serial is not a LiDAR)")
             lidar = RPLidarC1(port)
             lidar.start()
         except Exception as exc:

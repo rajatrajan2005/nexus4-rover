@@ -1230,8 +1230,12 @@ class LidarPortTests(unittest.TestCase):
     def test_fallback_first_cp210x_and_none(self):
         from lidar_c1 import find_lidar_port
         esp = self._fake_port("/dev/ttyUSB1", "CP2102 USB to UART Bridge Controller")
+        # ESP32-only USB serial (LiDAR unplugged) must NOT be grabbed as a LiDAR.
         with mock.patch("serial.tools.list_ports.comports", return_value=[esp]):
-            self.assertEqual(find_lidar_port(), "/dev/ttyUSB1")
+            self.assertIsNone(find_lidar_port())
+        ch340 = self._fake_port("/dev/ttyUSB2", "CH340 USB to UART")
+        with mock.patch("serial.tools.list_ports.comports", return_value=[ch340]):
+            self.assertEqual(find_lidar_port(), "/dev/ttyUSB2")
         with mock.patch("serial.tools.list_ports.comports", return_value=[]):
             self.assertIsNone(find_lidar_port())
 

@@ -163,17 +163,24 @@ class DifferentialDriveSim:
         self.max_pwm = int(robot.get("max_wheel_speed", 255))
         self.max_linear_speed = float(robot.get("max_linear_speed_mps", 0.6))
         self.deadband_pwm = int(robot.get("deadband_pwm", 0))
+        _s = self.max_linear_speed / max(self.max_pwm, 1)
+        self.left_k = float(robot.get("left_k_mps_per_duty", _s))
+        self.right_k = float(robot.get("right_k_mps_per_duty", _s))
+        self.deadband_left_pwm = int(robot.get("deadband_left_pwm", self.deadband_pwm))
+        self.deadband_right_pwm = int(robot.get("deadband_right_pwm", self.deadband_pwm))
         self.noise_scale = noise_scale
         self.heading_noise = heading_noise
         self.rng = random.Random(seed)
 
-    def pwm_to_speed(self, pwm: int) -> float:
+    def pwm_to_speed(self, pwm: int, side: str = "L") -> float:
         pwm = int(clamp(pwm, -self.max_pwm, self.max_pwm))
-        return (apply_deadband(pwm, self.deadband_pwm) / self.max_pwm) * self.max_linear_speed
+        if side == "R":
+            return apply_deadband(pwm, self.deadband_right_pwm) * self.right_k
+        return apply_deadband(pwm, self.deadband_left_pwm) * self.left_k
 
     def step(self, pose: Pose, left_pwm: int, right_pwm: int, dt: float) -> Pose:
-        v_l = self.pwm_to_speed(left_pwm)
-        v_r = self.pwm_to_speed(right_pwm)
+        v_l = self.pwm_to_speed(left_pwm, "L")
+        v_r = self.pwm_to_speed(right_pwm, "R")
         if self.noise_scale:
             v_l *= 1.0 + self.rng.uniform(-self.noise_scale, self.noise_scale)
             v_r *= 1.0 + self.rng.uniform(-self.noise_scale, self.noise_scale)

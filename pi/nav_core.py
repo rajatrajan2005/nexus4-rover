@@ -556,6 +556,10 @@ class PurePursuit:
         obstacle_stop_distance_m: float = 0.45,
         obstacle_slow_distance_m: float = 0.9,
         deadband_pwm: int = 0,
+        left_k_mps_per_duty: float | None = None,
+        right_k_mps_per_duty: float | None = None,
+        deadband_left_pwm: int | None = None,
+        deadband_right_pwm: int | None = None,
     ):
         self.wheel_base_m = wheel_base_m
         self.wheel_diameter_m = wheel_diameter_m
@@ -569,21 +573,32 @@ class PurePursuit:
         self.obstacle_stop_distance_m = obstacle_stop_distance_m
         self.obstacle_slow_distance_m = obstacle_slow_distance_m
         self.deadband_pwm = deadband_pwm
+        # Per-side ground-speed model (measured 2026-12-30): the right
+        # motor is stronger per duty and has a higher deadband. None
+        # falls back to the symmetric max_linear/deadband_pwm model.
+        _k = (max_linear_speed_mps / max_pwm) if max_pwm else 0.0
+        self.left_k_mps_per_duty = _k if left_k_mps_per_duty is None else left_k_mps_per_duty
+        self.right_k_mps_per_duty = _k if right_k_mps_per_duty is None else right_k_mps_per_duty
+        self.deadband_left_pwm = deadband_pwm if deadband_left_pwm is None else deadband_left_pwm
+        self.deadband_right_pwm = deadband_pwm if deadband_right_pwm is None else deadband_right_pwm
 
     def wheel_rpm(self, linear_mps: float) -> float:
         """Wheel rotational speed (rpm) for a desired linear wheel speed."""
         circumference = math.pi * self.wheel_diameter_m
         return (linear_mps / circumference) * 60.0 if circumference > 0 else 0.0
 
-    def _speed_to_pwm(self, linear_mps: float) -> int:
-        # Linear mapping: max_linear_speed_mps -> max_pwm. This is a calibration
-        # placeholder; real robots should map PWM to measured wheel speed
-        # (see wheel_rpm() for the wheel-diameter relationship).
-        if self.max_linear_speed_mps <= 0 or linear_mps == 0:
+    def _speed_to_pwm(self, linear_mps: float, side: str = "L") -> int:
+        # Inverse of the per-side deadband ground-speed model used by
+        # the simulator/dead-reckoning: pwm = deadband_side + |v|/k_side.
+        if linear_mps == 0:
             return 0
-        # Inverse of the deadband ground-speed model used by the
-        # simulator/dead-reckoning: pwm = deadband + |v| * max_pwm/max_linear.
-        scaled = self.deadband_pwm + (abs(linear_mps) / self.max_linear_speed_mps) * self.max_pwm
+        if side == "R":
+            k, db = self.right_k_mps_per_duty, self.deadband_right_pwm
+        else:
+            k, db = self.left_k_mps_per_duty, self.deadband_left_pwm
+        if k <= 0:
+            return 0
+        scaled = db + abs(linear_mps) / k
         return int(clamp(round(scaled), -self.max_pwm, self.max_pwm) * (1 if linear_mps > 0 else -1))
 
     def _find_lookahead_point(self, pose: Pose, path: Sequence[Point]) -> Optional[Point]:
@@ -680,8 +695,8 @@ class PurePursuit:
             v_left *= scale
             v_right *= scale
 
-        left_pwm = self._speed_to_pwm(v_left)
-        right_pwm = self._speed_to_pwm(v_right)
+        left_pwm = self._speed_to_pwm(v_left, "L")
+        right_pwm = self._speed_to_pwm(v_right, "R")
 
         # Ensure minimum movement when not arrived/blocked (avoid deadband stall).
         min_pwm = 45
@@ -730,6 +745,10 @@ class Navigator:
             obstacle_stop_distance_m=float(nav_cfg.get("obstacle_stop_distance_m", 0.45)),
             obstacle_slow_distance_m=float(nav_cfg.get("obstacle_slow_distance_m", 0.9)),
             deadband_pwm=int(robot.get("deadband_pwm", 0)),
+            left_k_mps_per_duty=robot.get("left_k_mps_per_duty"),
+            right_k_mps_per_duty=robot.get("right_k_mps_per_duty"),
+            deadband_left_pwm=robot.get("deadband_left_pwm"),
+            deadband_right_pwm=robot.get("deadband_right_pwm"),
         )
 
         # Static map: known obstacles, inflated once for safety clearance.

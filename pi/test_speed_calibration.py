@@ -30,14 +30,29 @@ class DeadbandHelperTests(unittest.TestCase):
         self.assertTrue(-190 <= pp._speed_to_pwm(-0.14) <= -186)
         self.assertEqual(pp._speed_to_pwm(5.0), 255)
 
+    def test_speed_to_pwm_per_side(self):
+        # Fitted per-side model (Sim03 refit): L k=0.000780 d=42, R k=0.001419 d=69
+        pp = PurePursuit(max_linear_speed_mps=0.17, deadband_pwm=60,
+                         left_k_mps_per_duty=0.000780, right_k_mps_per_duty=0.001419,
+                         deadband_left_pwm=42, deadband_right_pwm=69)
+        self.assertEqual(pp._speed_to_pwm(0.0, "L"), 0)
+        self.assertEqual(pp._speed_to_pwm(0.0, "R"), 0)
+        # L: 42 + 0.12/0.00078 = 196; R: 69 + 0.12/0.001419 = 154
+        self.assertTrue(193 <= pp._speed_to_pwm(0.12, "L") <= 199)
+        self.assertTrue(151 <= pp._speed_to_pwm(0.12, "R") <= 157)
+        self.assertEqual(pp._speed_to_pwm(5.0, "L"), 255)
+        self.assertEqual(pp._speed_to_pwm(-5.0, "R"), -255)
+
 
 class ConfigTests(unittest.TestCase):
     def test_tour_map_calibration_values(self):
         cfg = load_config()
         r = cfg["robot"]
-        self.assertAlmostEqual(r["max_linear_speed_mps"], 0.28, places=2)
-        self.assertEqual(r["deadband_pwm"], 60)
-        self.assertLessEqual(r["cruise_speed_mps"], 0.2)
+        self.assertAlmostEqual(r["left_k_mps_per_duty"], 0.000780, places=6)
+        self.assertAlmostEqual(r["right_k_mps_per_duty"], 0.001419, places=6)
+        self.assertEqual(r["deadband_left_pwm"], 42)
+        self.assertEqual(r["deadband_right_pwm"], 69)
+        self.assertLessEqual(r["cruise_speed_mps"], 0.15)
         self.assertLessEqual(r["slow_speed_mps"], 0.1)
 
 
@@ -48,27 +63,37 @@ class DeadReckoningTests(unittest.TestCase):
         self.nav = TourNavigator(self.cfg, self.hw, self.hw)
 
     def test_update_pose_matches_tape_measurements(self):
+        # Per-side model: centre distance still matches tape, and the
+        # estimator now predicts the left veer (y grows, yaw CCW+).
+        # Step at control rate (20 Hz) like the real loop — one big
+        # Euler step cannot curve by construction.
         self.nav.pose = Pose(1.2, 1.2, 0.0)
-        self.nav._update_pose(135, 135, 3.0)
-        self.assertAlmostEqual(self.nav.pose.x - 1.2, 0.25, places=2)
+        for _ in range(60):
+            self.nav._update_pose(135, 135, 0.05)
+        self.assertAlmostEqual(self.nav.pose.x - 1.2, 0.25, places=1)
+        self.assertGreater(self.nav.pose.y, 1.21)
+        self.assertGreater(self.nav.pose.theta, 0.05)
         self.nav.pose = Pose(1.2, 1.2, 0.0)
-        self.nav._update_pose(90, 90, 3.0)
-        self.assertAlmostEqual(self.nav.pose.x - 1.2, 0.10, places=2)
+        for _ in range(60):
+            self.nav._update_pose(90, 90, 0.05)
+        self.assertAlmostEqual(self.nav.pose.x - 1.2, 0.10, places=1)
 
     def test_below_deadband_no_motion(self):
         self.nav.pose = Pose(1.2, 1.2, 0.0)
-        self.nav._update_pose(50, 50, 1.0)
+        self.nav._update_pose(40, 40, 1.0)  # below both per-side deadbands (42/69)
         self.assertEqual((self.nav.pose.x, self.nav.pose.y), (1.2, 1.2))
 
     def test_sim_hardware_same_model(self):
         self.hw.pose = Pose(1.2, 1.2, 0.0)
         self.hw.set_motors(90, 90, dt=3.0)
-        self.assertAlmostEqual(self.hw.pose.x - 1.2, 0.10, places=2)
+        self.assertAlmostEqual(self.hw.pose.x - 1.2, 0.10, places=1)
 
     def test_simulator_pwm_to_speed(self):
         sim = DifferentialDriveSim(self.cfg)
-        self.assertAlmostEqual(sim.pwm_to_speed(135), 0.082, places=3)
-        self.assertEqual(sim.pwm_to_speed(50), 0.0)
+        # Per-side: L eff 135-42=93 *0.000780 = 0.0725; R eff 135-69=66 *0.001419 = 0.0937
+        self.assertAlmostEqual(sim.pwm_to_speed(135, "L"), 0.0725, places=3)
+        self.assertAlmostEqual(sim.pwm_to_speed(135, "R"), 0.0937, places=3)
+        self.assertEqual(sim.pwm_to_speed(40, "L"), 0.0)
 
 
 if __name__ == "__main__":

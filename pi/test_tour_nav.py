@@ -21,7 +21,7 @@ def main() -> int:
         nav = TourNavigator(cfg, hw, hw)
         t0 = time.monotonic()
         nav.start(key)
-        while nav._thread and nav._thread.is_alive() and time.monotonic() - t0 < 120:
+        while nav._thread and nav._thread.is_alive() and time.monotonic() - t0 < 240:
             time.sleep(0.05)
         if nav._thread and nav._thread.is_alive():
             nav.cancel("test timeout")

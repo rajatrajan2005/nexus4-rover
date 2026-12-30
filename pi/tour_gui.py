@@ -412,7 +412,7 @@ class TourNavigator:
         max_range = float(self.cfg["grid"].get("lidar_max_range_m", 8.0))
         start_t = time.monotonic()
         prev_tick = start_t
-        timeout_s = 180.0
+        timeout_s = 300.0  # calibrated cruise 0.10 m/s: 15 m routes need ~170 s
 
         try:
             if hasattr(self.rover, "clear_estop"):

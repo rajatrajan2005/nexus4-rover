@@ -46,12 +46,15 @@ class DeadbandHelperTests(unittest.TestCase):
 
 class ConfigTests(unittest.TestCase):
     def test_tour_map_calibration_values(self):
+        # Final interim block (checker-verdict 2026-12-30): A1 refit hedged
+        # for post-rewire sag relief; refit again after R1-R3 re-measurement.
         cfg = load_config()
         r = cfg["robot"]
-        self.assertAlmostEqual(r["left_k_mps_per_duty"], 0.000780, places=6)
-        self.assertAlmostEqual(r["right_k_mps_per_duty"], 0.001419, places=6)
-        self.assertEqual(r["deadband_left_pwm"], 42)
-        self.assertEqual(r["deadband_right_pwm"], 69)
+        self.assertAlmostEqual(r["left_k_mps_per_duty"], 0.00086, places=6)
+        self.assertAlmostEqual(r["right_k_mps_per_duty"], 0.00161, places=6)
+        self.assertEqual(r["deadband_left_pwm"], 34)
+        self.assertEqual(r["deadband_right_pwm"], 63)
+        self.assertAlmostEqual(r["max_linear_speed_mps"], 0.12, places=2)
         self.assertLessEqual(r["cruise_speed_mps"], 0.15)
         self.assertLessEqual(r["slow_speed_mps"], 0.1)
 
@@ -70,17 +73,18 @@ class DeadReckoningTests(unittest.TestCase):
         self.nav.pose = Pose(1.2, 1.2, 0.0)
         for _ in range(60):
             self.nav._update_pose(135, 135, 0.05)
-        self.assertAlmostEqual(self.nav.pose.x - 1.2, 0.25, places=1)
+        # Centre distance with final block: ((135-34)*kL+(135-63)*kR)/2*3 ≈ 0.304
+        self.assertTrue(0.28 <= self.nav.pose.x - 1.2 <= 0.33)
         self.assertGreater(self.nav.pose.y, 1.21)
         self.assertGreater(self.nav.pose.theta, 0.05)
         self.nav.pose = Pose(1.2, 1.2, 0.0)
         for _ in range(60):
             self.nav._update_pose(90, 90, 0.05)
-        self.assertAlmostEqual(self.nav.pose.x - 1.2, 0.10, places=1)
+        self.assertTrue(0.11 <= self.nav.pose.x - 1.2 <= 0.16)
 
     def test_below_deadband_no_motion(self):
         self.nav.pose = Pose(1.2, 1.2, 0.0)
-        self.nav._update_pose(40, 40, 1.0)  # below both per-side deadbands (42/69)
+        self.nav._update_pose(30, 30, 1.0)  # below both per-side deadbands (34/63)
         self.assertEqual((self.nav.pose.x, self.nav.pose.y), (1.2, 1.2))
 
     def test_sim_hardware_same_model(self):
@@ -90,10 +94,10 @@ class DeadReckoningTests(unittest.TestCase):
 
     def test_simulator_pwm_to_speed(self):
         sim = DifferentialDriveSim(self.cfg)
-        # Per-side: L eff 135-42=93 *0.000780 = 0.0725; R eff 135-69=66 *0.001419 = 0.0937
-        self.assertAlmostEqual(sim.pwm_to_speed(135, "L"), 0.0725, places=3)
-        self.assertAlmostEqual(sim.pwm_to_speed(135, "R"), 0.0937, places=3)
-        self.assertEqual(sim.pwm_to_speed(40, "L"), 0.0)
+        # Per-side final block: L eff 135-34=101 *0.00086 = 0.0869; R eff 135-63=72 *0.00161 = 0.1159
+        self.assertAlmostEqual(sim.pwm_to_speed(135, "L"), 0.0869, places=3)
+        self.assertAlmostEqual(sim.pwm_to_speed(135, "R"), 0.1159, places=3)
+        self.assertEqual(sim.pwm_to_speed(30, "L"), 0.0)
 
 
 if __name__ == "__main__":

@@ -341,7 +341,7 @@ def format_result(result: dict) -> str:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Headless 2D simulator for NEXUS-4 rover navigation")
     parser.add_argument("--map", default=os.path.join(THIS_DIR, "tour_map.json"), help="Path to tour_map.json")
-    parser.add_argument("--timeout", type=float, default=150.0, help="Per-destination timeout in seconds")
+    parser.add_argument("--timeout", type=float, default=240.0, help="Per-destination timeout in seconds")
     parser.add_argument("--verbose", action="store_true", help="Print periodic progress")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     args = parser.parse_args(argv)

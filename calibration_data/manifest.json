@@ -1,0 +1,155 @@
+{
+  "legs": [
+    {
+      "name": "fwd3m",
+      "direction": "forward",
+      "duration_s": 10.99,
+      "pairs": [
+        {
+          "share": 1.0,
+          "left": 135,
+          "right": 135
+        }
+      ],
+      "scan_start": {
+        "path": "calibration_data/run_forward_3m_scans.json",
+        "key": "start"
+      },
+      "scan_end": {
+        "path": "calibration_data/run_forward_3m_scans.json",
+        "key": "end"
+      },
+      "seed_fwd_m": 3.3,
+      "seed_lat_m": 0.0,
+      "seed_dtheta_deg": -3.98
+    },
+    {
+      "name": "fwd7ft",
+      "direction": "forward",
+      "duration_s": 7.11,
+      "pairs": [
+        {
+          "share": 1.0,
+          "left": 135,
+          "right": 135
+        }
+      ],
+      "scan_start": {
+        "path": "calibration_data/out_and_back_scans_7ft.json",
+        "key": "start"
+      },
+      "scan_end": {
+        "path": "calibration_data/out_and_back_scans_7ft.json",
+        "key": "turn"
+      },
+      "seed_fwd_m": 2.01,
+      "seed_lat_m": 0.0,
+      "seed_dtheta_deg": -2.48
+    },
+    {
+      "name": "fwd5m",
+      "direction": "forward",
+      "duration_s": 16.01,
+      "pairs": [
+        {
+          "share": 0.713,
+          "left": 144,
+          "right": 144
+        },
+        {
+          "share": 0.287,
+          "left": 128,
+          "right": 128
+        }
+      ],
+      "scan_start": {
+        "path": "calibration_data/run_straight5m_scans.json",
+        "key": "start",
+        "angle_min_rad": 5.3
+      },
+      "scan_end": {
+        "path": "calibration_data/run_straight5m_scans.json",
+        "key": "end"
+      },
+      "seed_fwd_m": 4.78,
+      "seed_lat_m": -0.21,
+      "seed_dtheta_deg": -5.8
+    },
+    {
+      "name": "rev3.3m",
+      "direction": "reverse",
+      "duration_s": 11.0,
+      "pairs": [
+        {
+          "share": 1.0,
+          "left": 135,
+          "right": 135
+        }
+      ],
+      "scan_start": {
+        "path": "calibration_data/run_3m_scans.json",
+        "key": "start"
+      },
+      "scan_end": {
+        "path": "calibration_data/run_3m_scans.json",
+        "key": "end"
+      },
+      "seed_fwd_m": -3.34,
+      "seed_lat_m": -0.85,
+      "seed_dtheta_deg": 26.76
+    },
+    {
+      "name": "rev7ft",
+      "direction": "reverse",
+      "duration_s": 7.11,
+      "pairs": [
+        {
+          "share": 1.0,
+          "left": 135,
+          "right": 135
+        }
+      ],
+      "scan_start": {
+        "path": "calibration_data/out_and_back_scans_7ft.json",
+        "key": "turn"
+      },
+      "scan_end": {
+        "path": "calibration_data/out_and_back_scans_7ft.json",
+        "key": "end"
+      },
+      "seed_fwd_m": -2.2,
+      "seed_lat_m": -0.45,
+      "seed_dtheta_deg": 19.26
+    },
+    {
+      "name": "rev5m",
+      "direction": "reverse",
+      "duration_s": 16.04,
+      "pairs": [
+        {
+          "share": 0.353,
+          "left": 138,
+          "right": 142
+        },
+        {
+          "share": 0.647,
+          "left": 129,
+          "right": 133
+        }
+      ],
+      "scan_start": {
+        "path": "calibration_data/run_reverse5m_scans.json",
+        "key": "start"
+      },
+      "scan_end": {
+        "path": "calibration_data/run_reverse5m_scans.json",
+        "key": "end"
+      },
+      "seed_fwd_m": -4.7,
+      "seed_lat_m": -0.88,
+      "seed_dtheta_deg": 17.7,
+      "min_inlier_fraction": 0.15,
+      "min_inliers": 15
+    }
+  ]
+}

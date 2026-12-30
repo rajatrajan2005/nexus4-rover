@@ -125,3 +125,19 @@ python3 pi/recalibrate.py rollback --backup-file <file>
 - Legacy manifests can point at saved scan JSON (`path`, `key`, optional
   `angle_min_rad`) plus `duration_s` and actual post-parity `pairs`
   (`[{"share":..., "left":..., "right":...}]`).
+
+### Archived calibration data (previous rides)
+
+The six LiDAR scan-matched rides used for calibration version 3 are preserved
+in `calibration_data/` with `calibration_data/manifest.json` (paths resolve
+relative to the repo root / `~/nexus4` when the directory is copied there).
+
+```bash
+# From repo root (or ~/nexus4 on the Pi)
+python3 pi/recalibrate.py report --manifest calibration_data/manifest.json
+python3 pi/recalibrate.py apply  --manifest calibration_data/manifest.json --dry-run
+```
+
+New runs recorded by `RideRecorder` live in `~/nexus4/rides/*.jsonl`; pass
+both sources to combine historical and new data:
+`python3 pi/recalibrate.py report --rides-dir ~/nexus4/rides --manifest calibration_data/manifest.json`.

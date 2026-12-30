@@ -45,10 +45,11 @@ def clamp(value: float, lo: float, hi: float) -> float:
 
 def apply_deadband(pwm: float, deadband_pwm: float) -> float:
     """Effective PWM after motor deadband: 0 within ±deadband, else
-    sign * (|pwm| - deadband). Post-rewire field anchor on the real rover
-    2026-12-30: ground speed ≈ 0.003641 * (|pwm| - 60) m/s, i.e.
-    v(135) ≈ 0.273 m/s (6 m in 21.97 s); deadband 60 inherited/unverified
-    at other duties, per-side split not measured."""
+    sign * (|pwm| - deadband). Post-rewire 3 m rerun anchor on the real
+    rover 2026-12-30 (raw LiDAR ICP: 3.296 m in 10.99 s at duty 135):
+    ground speed ≈ 0.003999 * (|pwm| - 60) m/s, v(135) ≈ 0.2999 m/s;
+    deadband 60 inherited/unverified at other duties, per-side split not
+    measured."""
     if abs(pwm) <= deadband_pwm:
         return 0
     return pwm - deadband_pwm if pwm > 0 else pwm + deadband_pwm

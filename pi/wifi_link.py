@@ -81,21 +81,28 @@ class WifiRover:
         return self.last_contact > 0 and (time.monotonic() - self.last_contact) < 2.0
 
     def probe(self, timeout_s: float = 0.25) -> bool:
-        """Quick one-shot /health check; updates last_contact without retrying."""
-        with self._lock:
-            try:
-                conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout_s)
-                conn.request("GET", "/health")
-                resp = conn.getresponse()
-                resp.read()
-                resp.close()
-                conn.close()
-                self.last_contact = time.monotonic()
-                self.last_error = None
-                return True
-            except (OSError, http.client.HTTPException) as exc:
+        """Quick one-shot /health check; updates last_contact without retrying.
+
+        The HTTP exchange runs on a private connection WITHOUT _lock (like
+        probe_health): holding _lock across it would stall set_motors /
+        keepalive drive sends for up to timeout_s. Only the shared
+        last_contact/last_error updates take the lock, briefly, afterwards.
+        """
+        try:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout_s)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            resp.read()
+            resp.close()
+            conn.close()
+        except (OSError, http.client.HTTPException) as exc:
+            with self._lock:
                 self.last_error = str(exc)
-                return False
+            return False
+        with self._lock:
+            self.last_contact = time.monotonic()
+            self.last_error = None
+        return True
 
     def _request(self, path: str) -> str:
         """One GET request, reconnecting once if the connection is stale."""
@@ -116,7 +123,10 @@ class WifiRover:
                 except (OSError, http.client.HTTPException) as exc:
                     self.last_error = str(exc)
                     if self._conn is not None:
-                        self._conn.close()
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass  # a failing close must not mask the retry
                         self._conn = None
                     if attempt == 1:
                         raise ConnectionError(
@@ -133,14 +143,17 @@ class WifiRover:
 
     def _keepalive_loop(self) -> None:
         while not self._stop.wait(self.keepalive_s):
+            # Hold _lock across copy+send: releasing it between the two let a
+            # concurrent stop()/estop() clear _last and send its command,
+            # after which this thread re-sent the stale drive command.
             with self._lock:
                 cmd = self._last
-            if cmd is None:
-                continue
-            try:
-                self._send_drive(*cmd)
-            except ConnectionError:
-                pass  # keep retrying; don't kill the thread on a brief Wi-Fi drop
+                if cmd is None:
+                    continue
+                try:
+                    self._send_drive(*cmd)
+                except Exception:
+                    pass  # keep retrying; don't kill the thread on a brief Wi-Fi drop
 
     # ---------- rover commands ----------
 
@@ -190,9 +203,11 @@ class WifiRover:
         being resent; raises ConnectionError if the ESP32 is unreachable.
         Safe to call concurrently from a background thread.
         """
+        # Hold _lock across clear+request (RLock: _request re-enters) so a
+        # keepalive send in flight lands BEFORE /estop, never after it.
         with self._lock:
             self._last = None
-        self._request("/estop")
+            self._request("/estop")
 
     def clear_estop(self) -> None:
         self._request("/clear")
@@ -209,7 +224,10 @@ class WifiRover:
             pass
         with self._lock:
             if self._conn is not None:
-                self._conn.close()
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
                 self._conn = None
 
     def __enter__(self) -> "WifiRover":

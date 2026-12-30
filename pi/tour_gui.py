@@ -259,6 +259,7 @@ class TourNavigator:
         self.controller = make_controller(cfg)
         self.pose = Pose(**cfg["start_pose"])
         self._cancel = threading.Event()
+        self._run_gen = 0  # bumped by cancel(); a superseded _run thread checks it and exits
         self._lock = threading.Lock()
         self._total_dist = 0.0
         self._scan_match_cfg: dict[str, Any] = parse_scan_match_cfg(cfg)
@@ -287,7 +288,13 @@ class TourNavigator:
         g._blocked = [row[:] for row in b._blocked]
         return g
 
+    def _is_current_run(self, gen: int) -> bool:
+        with self._lock:
+            return gen == self._run_gen
+
     def cancel(self, message: str = "Stopped") -> None:
+        with self._lock:
+            self._run_gen += 1  # supersede any live _run thread, even if start() clears _cancel
         self._cancel.set()
         try:
             self.rover.stop()
@@ -324,6 +331,7 @@ class TourNavigator:
         self.cancel("")
         self._cancel.clear()
         with self._lock:
+            gen = self._run_gen
             total = math.hypot(goal[0] - self.pose.x, goal[1] - self.pose.y)
             self._total_dist = total
             self.status.update(
@@ -335,7 +343,7 @@ class TourNavigator:
                 progress=0.0,
             )
         self._thread = threading.Thread(
-            target=self._run, args=(dest_key,), name=f"tour-{dest_key}", daemon=True
+            target=self._run, args=(dest_key, gen), name=f"tour-{dest_key}", daemon=True
         )
         self._thread.start()
 
@@ -404,7 +412,41 @@ class TourNavigator:
         )
         return True
 
-    def _run(self, dest_key: str) -> None:
+    def _tick_grid(self, pose: Pose, scan: Any, max_range: float) -> OccupancyGrid:
+        """Fresh static grid + this tick's scan hits, inflated once.
+
+        The static grid is already inflated, and OccupancyGrid.inflate()
+        marks its halo as OCCUPIED, so a full inflate() here would expand
+        that halo a second time (0.35 m -> ~0.7 m around static geometry)
+        and cost O(all occupied cells) every control tick. Inflate only
+        the new scan hits instead (same approach as nav_core.Navigator).
+        """
+        grid = self._fresh_grid()
+        if scan is not None and getattr(scan, "readings", None):
+            grid.from_scan(pose, scan, max_range)
+            inflation = float(self.cfg["grid"].get("inflation_m", 0.35))
+            r_cells = int(math.ceil(inflation / grid.resolution))
+            new_hits = [
+                (cx, cy)
+                for cy in range(grid.rows)
+                for cx in range(grid.cols)
+                if grid._cells[cy][cx] == grid.OCCUPIED
+                and not self.base_grid._blocked[cy][cx]
+            ]
+            for cx, cy in new_hits:
+                for dy in range(-r_cells, r_cells + 1):
+                    for dx in range(-r_cells, r_cells + 1):
+                        nx, ny = cx + dx, cy + dy
+                        if not grid.in_bounds(nx, ny):
+                            continue
+                        if dx * dx + dy * dy <= r_cells * r_cells:
+                            grid._blocked[ny][nx] = True
+                            grid._cells[ny][nx] = grid.OCCUPIED
+        return grid
+
+    def _run(self, dest_key: str, gen: int | None = None) -> None:
+        if gen is None:
+            gen = self._run_gen
         dest = self.cfg["destinations"][dest_key]
         goal = (float(dest["x"]), float(dest["y"]))
         hz = float(self.cfg["navigation"]["control_hz"])
@@ -418,34 +460,31 @@ class TourNavigator:
             if hasattr(self.rover, "clear_estop"):
                 self.rover.clear_estop()
 
-            while not self._cancel.is_set():
+            while not self._cancel.is_set() and self._is_current_run(gen):
                 t0 = time.monotonic()
                 dt = min(max(t0 - prev_tick, 0.01), 0.2)
                 prev_tick = t0
                 elapsed = t0 - start_t
                 if elapsed > timeout_s:
-                    self._finish("timeout", f"Timed out heading to {dest['name']}")
+                    self._finish("timeout", f"Timed out heading to {dest['name']}", gen)
                     return
 
                 scan = self.lidar.latest_scan()
                 self._maybe_scan_match(scan)
                 npts = len(scan.readings) if hasattr(scan, "readings") else 0
-                self.grid = self._fresh_grid()
-                if npts > 0:
-                    self.grid.from_scan(self.pose, scan, max_range)
-                    self.grid.inflate(self.cfg["grid"].get("inflation_m", 0.35))
+                self.grid = self._tick_grid(self.pose, scan, max_range)
 
                 link = "OK" if getattr(self.rover, "connected", True) else "LOST"
                 if link == "LOST":
                     never_seen = getattr(self.rover, "last_contact", 1.0) == 0.0
                     msg = ("ESP32 at 192.168.50.2 not found - flash ESP32 and enable AP"
                            if never_seen else "Wi-Fi link to ESP32 lost")
-                    self._finish("error", msg)
+                    self._finish("error", msg, gen)
                     return
 
                 dist_goal = math.hypot(goal[0] - self.pose.x, goal[1] - self.pose.y)
                 if dist_goal <= self.controller.goal_tolerance_m:
-                    self._finish("arrived", f"Arrived at {dest['name']} in {elapsed:.1f}s")
+                    self._finish("arrived", f"Arrived at {dest['name']} in {elapsed:.1f}s", gen)
                     return
 
                 path = astar(self.grid, (self.pose.x, self.pose.y), goal)
@@ -474,9 +513,11 @@ class TourNavigator:
                         )
                         self.status["elapsed"] = elapsed
                 elif ctrl_status == "arrived":
-                    self._finish("arrived", f"Arrived at {dest['name']} in {elapsed:.1f}s")
+                    self._finish("arrived", f"Arrived at {dest['name']} in {elapsed:.1f}s", gen)
                     return
                 else:
+                    if not self._is_current_run(gen):
+                        return  # superseded mid-tick; the new run owns the rover
                     if isinstance(self.rover, SimHardware):
                         self.rover.set_motors(left, right, dt)
                     else:
@@ -501,14 +542,18 @@ class TourNavigator:
 
                 time.sleep(max(0.0, period - (time.monotonic() - t0)))
         except Exception as exc:
-            self._finish("error", f"Navigation error: {exc}")
+            self._finish("error", f"Navigation error: {exc}", gen)
         finally:
-            try:
-                self.rover.stop()
-            except Exception:
-                pass
+            # A superseded run must not stop the rover out from under its replacement.
+            if self._is_current_run(gen):
+                try:
+                    self.rover.stop()
+                except Exception:
+                    pass
 
-    def _finish(self, state: str, detail: str) -> None:
+    def _finish(self, state: str, detail: str, gen: int | None = None) -> None:
+        if gen is not None and not self._is_current_run(gen):
+            return
         try:
             self.rover.stop()
         except Exception:

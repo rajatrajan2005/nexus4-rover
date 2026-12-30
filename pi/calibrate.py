@@ -115,7 +115,7 @@ def main() -> None:
                 lr = drive_key(rover, ch, args.speed)
                 if lr != (0, 0):
                     rover.set_motors(*lr)
-                    update_pose(pose, *lr, 0.1, cfg)
+                    update_pose(pose, *lr, dt, cfg)
                     print(f"\r({pose.x:.2f}, {pose.y:.2f}, {math.degrees(pose.theta):.0f}°)  ", end="", flush=True)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)

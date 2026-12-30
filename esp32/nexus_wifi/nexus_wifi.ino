@@ -416,13 +416,38 @@ void runControlLoop(float dt) {
     activeTurn     = failsafeTurn     * (1.0f - k);
   } else {
     inFailsafe = false;
+#if CLOSED_LOOP_ENABLED
+    // Slew limits are a closed-loop feature (see THROTTLE_SLEW_PER_SEC):
+    // in open-loop mode apply the command directly, as documented for
+    // CLOSED_LOOP_ENABLED=false. Applying slew here made pulsed open-loop
+    // drives lag the Pi's instant-PWM dead-reckoning by 0.17-0.33 s and
+    // decayed throttle/turn at different rates on every stop.
     const float dT = THROTTLE_SLEW_PER_SEC * dt;
     const float dR = TURN_SLEW_PER_SEC     * dt;
     activeThrottle += constrain(cmdThrottle - activeThrottle, -dT, dT);
     activeTurn     += constrain(cmdTurn     - activeTurn,     -dR, dR);
+#else
+    activeThrottle = cmdThrottle;
+    activeTurn     = cmdTurn;
+#endif
   }
 
   // -------- 4a. Calibration test mode (direct PWM, bypasses PID) --------
+  if (testMode && age > CMD_TIMEOUT_MS) {
+    // The watchdog must also govern /motor: without this, a phone that
+    // disconnects mid-hold left testLeftRaw/testRightRaw driving forever.
+    testMode = false;
+    testLeftRaw = testRightRaw = 0;
+    cmdThrottle = cmdTurn = 0.0f;
+    activeThrottle = activeTurn = 0.0f;
+    stopMotors();
+    lastDutyL = lastDutyR = 0.0f;
+    pidReset(pidL, speedL);
+    pidReset(pidR, speedR);
+    loopCounter++;
+    if (now - hzWindowMs >= 1000) { loopHz = loopCounter; loopCounter = 0; hzWindowMs = now; }
+    return;
+  }
   if (testMode) {
     setLeftMotorDirect(testLeftRaw);
     setRightMotorDirect(testRightRaw);

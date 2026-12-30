@@ -84,9 +84,12 @@ uint32_t lastWifiReconnectMs = 0;
 #define CLOSED_LOOP_ENABLED false
 
 // ===========================================================================
-//  Calibration defaults (unchanged)
+//  Calibration defaults
+//  Rewired hardware working config: leftReverse=true, rightReverse=true,
+//  both trims 1.0. These defaults only seed a fresh/erased NVS; the
+//  saved NVS keys (leftRev/rightRev/leftTrim/rightTrim) are preserved.
 // ===========================================================================
-const bool  DEFAULT_LEFT_MOTOR_REVERSED  = false;
+const bool  DEFAULT_LEFT_MOTOR_REVERSED  = true;
 const bool  DEFAULT_RIGHT_MOTOR_REVERSED = true;
 const float DEFAULT_LEFT_TRIM  = 1.0f;
 const float DEFAULT_RIGHT_TRIM = 1.0f;
@@ -299,6 +302,18 @@ void driveRover(int throttle, int turn) {
   cmdThrottle = (float)throttle / 255.0f;
   cmdTurn     = (float)turn     / 255.0f;
   testMode    = false;
+  testLeftRaw = testRightRaw = 0;
+}
+
+// Drop every queued drive/test command so a stop, estop, config change
+// or rejected request can never resume stale motion on the next tick.
+void clearMotionCommands() {
+  cmdThrottle = cmdTurn = 0.0f;
+  activeThrottle = activeTurn = 0.0f;
+  failsafeThrottle = failsafeTurn = 0.0f;
+  inFailsafe = false;
+  testMode = false;
+  testLeftRaw = testRightRaw = 0;
 }
 
 // ===========================================================================
@@ -443,10 +458,7 @@ void runControlLoop(float dt) {
   if (testMode && age > CMD_TIMEOUT_MS) {
     // The watchdog must also govern /motor: without this, a phone that
     // disconnects mid-hold left testLeftRaw/testRightRaw driving forever.
-    testMode = false;
-    testLeftRaw = testRightRaw = 0;
-    cmdThrottle = cmdTurn = 0.0f;
-    activeThrottle = activeTurn = 0.0f;
+    clearMotionCommands();
     stopMotors();
     lastDutyL = lastDutyR = 0.0f;
     pidReset(pidL, speedL);
@@ -512,13 +524,24 @@ float clampTrim(float v) { return v < 0.50f ? 0.50f : (v > 1.00f ? 1.00f : v); }
 
 bool readBoolArg(const char* name, bool cur) {
   if (!server.hasArg(name)) return cur;
-  String v = server.arg(name); v.toLowerCase();
-  return v == "1" || v == "true" || v == "on" || v == "yes";
+  String v = server.arg(name);
+  v.trim();
+  v.toLowerCase();
+  if (v == "1" || v == "true" || v == "on" || v == "yes") return true;
+  if (v == "0" || v == "false" || v == "off" || v == "no") return false;
+  return cur;  // malformed value must never flip polarity
 }
 
 float readTrimArg(const char* name, float cur) {
   if (!server.hasArg(name)) return cur;
-  return clampTrim(server.arg(name).toFloat());
+  String raw = server.arg(name);
+  raw.trim();
+  if (raw.length() == 0) return cur;
+  const char* start = raw.c_str();
+  char* end = NULL;
+  float v = strtof(start, &end);
+  if (end == start || *end != '\0' || !(v == v)) return cur;
+  return clampTrim(v);
 }
 
 void loadDriveConfig() {
@@ -618,20 +641,20 @@ const char index_html[] PROGMEM = R"=====(
 
   <section class="panel">
     <h2>Calibration</h2>
-    <label class="row check"><input id="leftReverse" type="checkbox"> Reverse left side</label>
-    <label class="row check"><input id="rightReverse" type="checkbox"> Reverse right side</label>
+    <label class="row check"><input id="leftReverse" type="checkbox" disabled> Reverse left side</label>
+    <label class="row check"><input id="rightReverse" type="checkbox" disabled> Reverse right side</label>
 
     <div class="row">
       <label for="leftTrim">Left trim</label>
       <output id="leftTrimValue">100%</output>
     </div>
-    <input id="leftTrim" type="range" min="50" max="100" value="100">
+    <input id="leftTrim" type="range" min="50" max="100" value="100" disabled>
 
     <div class="row">
       <label for="rightTrim">Right trim</label>
       <output id="rightTrimValue">100%</output>
     </div>
-    <input id="rightTrim" type="range" min="50" max="100" value="100">
+    <input id="rightTrim" type="range" min="50" max="100" value="100" disabled>
 
     <div class="tests">
       <button class="testBtn" id="leftFwd">LEFT FWD</button>
@@ -640,13 +663,14 @@ const char index_html[] PROGMEM = R"=====(
       <button class="testBtn" id="rightBack">RIGHT BACK</button>
     </div>
     <div class="row">
-      <button class="smallBtn" id="resetConfig">RESET CALIBRATION</button>
+      <button class="smallBtn" id="resetConfig" disabled>RESET CALIBRATION</button>
     </div>
   </section>
 </main>
 
 <script>
 var holdTimer = null;
+var configLoaded = false;
 var statusEl = document.getElementById("status");
 
 function el(id) {
@@ -662,7 +686,7 @@ function currentSpeed() {
 }
 
 function request(path) {
-  fetch(path, {cache:"no-store"})
+  return fetch(path, {cache:"no-store"})
     .then(function(){ setStatus("connected"); })
     .catch(function(){ setStatus("connection lost"); });
 }
@@ -722,15 +746,20 @@ function updateTrimLabels() {
   el("rightTrimValue").textContent = el("rightTrim").value + "%";
 }
 
-function applyConfig() {
+function setCalibrationEnabled(enabled) {
+  ["leftReverse", "rightReverse", "leftTrim", "rightTrim", "resetConfig"].forEach(function(id) {
+    el(id).disabled = !enabled;
+  });
+}
+
+function applyConfig(key, value) {
+  // Send only the control the user changed: omitted fields keep their
+  // saved ESP32 values, and out-of-order requests cannot clobber each other.
+  if (!configLoaded) {
+    return;
+  }
   updateTrimLabels();
-  var leftTrim = (Number(el("leftTrim").value) / 100).toFixed(2);
-  var rightTrim = (Number(el("rightTrim").value) / 100).toFixed(2);
-  var url = "/config?leftReverse=" + (el("leftReverse").checked ? 1 : 0)
-    + "&rightReverse=" + (el("rightReverse").checked ? 1 : 0)
-    + "&leftTrim=" + leftTrim
-    + "&rightTrim=" + rightTrim;
-  request(url);
+  request("/config?" + key + "=" + encodeURIComponent(value));
 }
 
 function loadConfig() {
@@ -744,9 +773,17 @@ function loadConfig() {
       el("speed").value = config.defaultSpeed || 180;
       updateSpeedLabel();
       updateTrimLabels();
+      configLoaded = true;
+      setCalibrationEnabled(true);
       setStatus("connected");
     })
-    .catch(function(){ setStatus("connection lost"); });
+    .catch(function(){
+      // Never post calibration values before the ESP32's saved config is known.
+      configLoaded = false;
+      setCalibrationEnabled(false);
+      setStatus("connection lost");
+      setTimeout(loadConfig, 2000);
+    });
 }
 
 bindHold("btnF", function(){ startRepeat(function(){ sendDrive(currentSpeed(), 0); }); });
@@ -764,15 +801,25 @@ el("btnStop").addEventListener("pointerdown", function(event) {
 });
 el("btnStop").addEventListener("click", stopHold);
 el("speed").addEventListener("input", updateSpeedLabel);
-el("leftReverse").addEventListener("change", applyConfig);
-el("rightReverse").addEventListener("change", applyConfig);
-el("leftTrim").addEventListener("change", applyConfig);
-el("rightTrim").addEventListener("change", applyConfig);
+el("leftReverse").addEventListener("change", function() {
+  applyConfig("leftReverse", el("leftReverse").checked ? 1 : 0);
+});
+el("rightReverse").addEventListener("change", function() {
+  applyConfig("rightReverse", el("rightReverse").checked ? 1 : 0);
+});
+el("leftTrim").addEventListener("change", function() {
+  applyConfig("leftTrim", (Number(el("leftTrim").value) / 100).toFixed(2));
+});
+el("rightTrim").addEventListener("change", function() {
+  applyConfig("rightTrim", (Number(el("rightTrim").value) / 100).toFixed(2));
+});
 el("leftTrim").addEventListener("input", updateTrimLabels);
 el("rightTrim").addEventListener("input", updateTrimLabels);
 el("resetConfig").addEventListener("click", function() {
-  request("/config?reset=1");
-  setTimeout(loadConfig, 200);
+  if (!configLoaded) {
+    return;
+  }
+  request("/config?reset=1").then(loadConfig);
 });
 
 document.addEventListener("visibilitychange", function(){
@@ -839,8 +886,8 @@ void handleDrive() {
 // /motor?side=left|right&speed=-255..255 — calibration, bypasses PID
 void handleMotorTest() {
   if (!server.hasArg("side")) {
+    clearMotionCommands();
     stopMotors();
-    testMode = false;
     server.send(400, "text/plain", "missing side");
     return;
   }
@@ -849,16 +896,18 @@ void handleMotorTest() {
   int speed = readSignedSpeedArg("speed", "s", DEFAULT_DRIVE_SPEED);
 
   if (side == "left" || side == "l") {
+    clearMotionCommands();
     testLeftRaw  = speed;
     testRightRaw = 0;
     testMode = true;
   } else if (side == "right" || side == "r") {
+    clearMotionCommands();
     testLeftRaw  = 0;
     testRightRaw = speed;
     testMode = true;
   } else {
+    clearMotionCommands();
     stopMotors();
-    testMode = false;
     server.send(400, "text/plain", "bad side");
     return;
   }
@@ -870,7 +919,7 @@ void handleMotorTest() {
 void handleConfig() {
   bool changed = false;
 
-  if (server.hasArg("reset")) {
+  if (server.hasArg("reset") && readBoolArg("reset", false)) {
     resetDriveConfig();
     changed = true;
   } else {
@@ -893,8 +942,8 @@ void handleConfig() {
   }
 
   if (changed) {
+    clearMotionCommands();
     stopMotors();
-    testMode = false;
     lastCmdTime = millis();
   }
 
@@ -970,9 +1019,7 @@ void handleHealth() {
 
 void handleEstop() {
   estopped = true;
-  cmdThrottle = cmdTurn = 0.0f;
-  activeThrottle = activeTurn = 0.0f;
-  testMode = false;
+  clearMotionCommands();
   stopMotors();
   faultCount++;
   server.send(200, "application/json", "{\"ok\":true,\"s\":\"ESTOP\"}");
@@ -980,6 +1027,7 @@ void handleEstop() {
 
 void handleClearEstop() {
   estopped = false;
+  clearMotionCommands();
   pidReset(pidL, speedL);
   pidReset(pidR, speedR);
   lastCmdTime = millis();
@@ -1128,9 +1176,7 @@ void loop() {
   } else {
     if (wifiIsSTA) {
       wifiIsSTA = false;
-      cmdThrottle = cmdTurn = 0.0f;
-      activeThrottle = activeTurn = 0.0f;
-      testMode = false;
+      clearMotionCommands();
       stopMotors();
       lastCmdTime = 0;
       Serial.println(F("[NEXUS-RC] STA link lost — WiFi.reconnect()"));

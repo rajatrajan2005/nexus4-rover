@@ -12,7 +12,7 @@ struct Side {
 };
 
 Side sides[] = {
-  {18, 26, 27, 14,  1.0f},  // left
+  {18, 26, 27, 14, -1.0f},  // left: reversed after rewiring
   {32, 33, 12, 13, -1.0f},  // right: mirrored, so reversed
 };
 
@@ -67,13 +67,22 @@ void setup() {
 void loop() {
   static char line[16];
   static size_t n = 0;
+  static bool overflow = false;
   static unsigned long lastTick = 0;
 
   while (Serial.available()) {  // never blocks, so the watchdog always runs
     char c = Serial.read();
     if (c != '\n') {
+      if (c == '\r') continue;
+      if (overflow) continue;
       if (n < sizeof(line) - 1) line[n++] = c;
+      else overflow = true;  // drop the whole overlong line
       continue;
+    }
+    if (overflow) {
+      overflow = false;
+      n = 0;
+      continue;  // overlong line must not be parsed as a valid command
     }
     line[n] = '\0';
     n = 0;

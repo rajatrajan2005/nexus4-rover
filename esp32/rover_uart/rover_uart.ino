@@ -123,10 +123,21 @@ void replyErr(const String &reason) {
   LINK.printf("ERR:%s\n", reason.c_str());
 }
 
-void processLine(const String &line) {
-  lastCommandMs = millis(); // any valid traffic counts as "Pi alive"
+static bool parseIntStrict(const String &s, int &out) {
+  const char *start = s.c_str();
+  char *end = nullptr;
+  long v = strtol(start, &end, 10);
+  if (end == start) return false;
+  while (*end == ' ' || *end == '\t') ++end;
+  if (*end != '\0') return false;
+  if (v < -100000L || v > 100000L) return false;
+  out = (int)v;
+  return true;
+}
 
+void processLine(const String &line) {
   if (line == "PING") {
+    lastCommandMs = millis(); // valid traffic counts as "Pi alive"
     LINK.println("PONG");
     return;
   }
@@ -136,6 +147,7 @@ void processLine(const String &line) {
     return;
   }
   if (line == "STATUS") {
+    lastCommandMs = millis();
     int batteryMv = analogReadMilliVolts(BATTERY_PIN); // 0 if no divider attached
     LINK.printf("STATUS:ok,%lu,%d,%d,%d\n",
                 (unsigned long)millis(), batteryMv, leftSpeed, rightSpeed);
@@ -148,8 +160,12 @@ void processLine(const String &line) {
       replyErr("MOTOR_FORMAT");
       return;
     }
-    int l = line.substring(firstColon + 1, secondColon).toInt();
-    int r = line.substring(secondColon + 1).toInt();
+    int l = 0, r = 0;
+    if (!parseIntStrict(line.substring(firstColon + 1, secondColon), l) ||
+        !parseIntStrict(line.substring(secondColon + 1), r)) {
+      replyErr("MOTOR_FORMAT");
+      return;
+    }
     if (l < -255 || l > 255 || r < -255 || r > 255) {
       replyErr("MOTOR_RANGE");
       return;
@@ -159,10 +175,11 @@ void processLine(const String &line) {
     return;
   }
   if (line.startsWith("EVENT:")) {
+    lastCommandMs = millis();
     replyOK(line.substring(0, 24));
     return;
   }
-  replyErr("UNKNOWN_CMD");
+  replyErr("UNKNOWN_CMD");  // malformed traffic must not feed the watchdog
 }
 
 // ---------- Arduino lifecycle ----------
@@ -189,20 +206,29 @@ void setup() {
 }
 
 void loop() {
+  static bool overflow = false;
   // Read bytes from the Pi without blocking
   while (LINK.available() > 0) {
     char c = (char)LINK.read();
     if (c == '\n' || c == '\r') {
+      if (overflow) {
+        overflow = false;
+        rxLine = "";
+        continue;
+      }
       if (rxLine.length() > 0) {
         String cmd = rxLine;
         cmd.trim();
         rxLine = "";
         processLine(cmd);
       }
+    } else if (overflow) {
+      continue;  // ignore the rest of an overlong line
     } else if (rxLine.length() < MAX_LINE) {
       rxLine += c;
     } else {
-      rxLine = ""; // overflow: drop the malformed line
+      rxLine = ""; // overflow: drop the malformed line, report once
+      overflow = true;
       replyErr("LINE_TOO_LONG");
     }
   }

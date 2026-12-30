@@ -50,6 +50,13 @@ uint32_t lastWifiReconnectMs = 0;
 
 // ===========================================================================
 //  Motor driver pins (unchanged)
+//  Exactly TWO BTS7960 channels exist: the L_* pins drive BOTH left motors
+//  wired in parallel to that module's M+/M- output, R_* drives both right
+//  motors. There is no per-wheel PWM, trim or reverse in firmware or
+//  hardware - leftMotorReversed/rightMotorReversed flip a whole SIDE.
+//  If one wheel of a side runs backwards, swap that motor's two leads at
+//  the driver output (wiring fix); it cannot be corrected in software.
+//  Verify with pi/wheel_sync_test.py (rover lifted) after any motor work.
 // ===========================================================================
 #define L_RPWM 18
 #define L_LPWM 26

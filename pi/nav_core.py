@@ -573,9 +573,13 @@ class PurePursuit:
         self.obstacle_stop_distance_m = obstacle_stop_distance_m
         self.obstacle_slow_distance_m = obstacle_slow_distance_m
         self.deadband_pwm = deadband_pwm
-        # Per-side ground-speed model (measured 2026-12-30): the right
-        # motor is stronger per duty and has a higher deadband. None
-        # falls back to the symmetric max_linear/deadband_pwm model.
+        # Per-side ground-speed model, refit after the wheel-sync audit:
+        # earlier per-side fits (2026-12-30) were contaminated by one left
+        # wheel running backwards (2 BTS7960 channels drive side pairs in
+        # parallel, so no per-wheel software correction exists) and are
+        # discarded; tour_map.json now carries a symmetric interim model
+        # until post-rewire tape runs refit each side. None falls back to
+        # the symmetric max_linear/deadband_pwm model.
         _k = (max_linear_speed_mps / max_pwm) if max_pwm else 0.0
         self.left_k_mps_per_duty = _k if left_k_mps_per_duty is None else left_k_mps_per_duty
         self.right_k_mps_per_duty = _k if right_k_mps_per_duty is None else right_k_mps_per_duty

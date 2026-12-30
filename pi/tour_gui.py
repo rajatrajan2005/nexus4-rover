@@ -81,6 +81,22 @@ def _scan_match_enabled(value: Any) -> bool:
     return value is True or (type(value) is int and value == 1)
 
 
+def _wheel_sync_verified(cfg: dict[str, Any]) -> bool:
+    """True only if robot.wheel_sync_verified is boolean True or int 1.
+
+    Fail-safe gate (same strict parsing as _scan_match_enabled): the
+    firmware drives two motors per BTS7960 channel, so one reversed
+    motor lead makes a wheel fight its pair and no software trim can
+    fix it. A real rover must not start a tour until a lifted
+    wheel_sync_test.py run has passed and this flag is set in
+    tour_map.json (robot.wheel_sync_verified). Missing/anything else
+    means NOT verified. SimHardware is exempt (no physical wheels)."""
+    robot = cfg.get("robot", {}) if isinstance(cfg, dict) else {}
+    if not isinstance(robot, dict):
+        robot = {}
+    return _scan_match_enabled(robot.get("wheel_sync_verified", False))
+
+
 def _finite_float_or_default(value: Any, default: float) -> float:
     """float(value) iff value is a finite non-bool int/float, else default."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -457,6 +473,12 @@ class TourNavigator:
         timeout_s = 300.0  # calibrated cruise 0.10 m/s: 15 m routes need ~170 s
 
         try:
+            if not isinstance(self.rover, SimHardware) and not _wheel_sync_verified(self.cfg):
+                self._finish(
+                    "error",
+                    "Wheel sync not verified - run wheel_sync_test.py lifted first",
+                )
+                return
             if hasattr(self.rover, "clear_estop"):
                 self.rover.clear_estop()
 

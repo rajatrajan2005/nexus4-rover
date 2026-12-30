@@ -160,12 +160,21 @@ class DifferentialDriveSim:
     def __init__(self, config: dict, seed: int = 42, noise_scale: float = 0.005, heading_noise: float = 0.005):
         robot = config.get("robot", {})
         self.wheel_base = float(robot.get("wheel_base_m", 0.42))
+        self.wheel_diameter = float(robot.get("wheel_diameter_m", 0.072))
+        self.motor_to_front_body_m = float(robot.get("motor_to_front_body_m", 0.04))
         self.max_pwm = int(robot.get("max_wheel_speed", 255))
         self.max_linear_speed = float(robot.get("max_linear_speed_mps", 0.6))
         self.deadband_pwm = int(robot.get("deadband_pwm", 0))
         _s = self.max_linear_speed / max(self.max_pwm, 1)
         self.left_k = float(robot.get("left_k_mps_per_duty", _s))
         self.right_k = float(robot.get("right_k_mps_per_duty", _s))
+        rev_factor = float(robot.get("reverse_speed_factor", 1.0))
+        self.left_reverse_k = float(
+            robot.get("left_reverse_k_mps_per_duty", self.left_k * rev_factor)
+        )
+        self.right_reverse_k = float(
+            robot.get("right_reverse_k_mps_per_duty", self.right_k * rev_factor)
+        )
         self.deadband_left_pwm = int(robot.get("deadband_left_pwm", self.deadband_pwm))
         self.deadband_right_pwm = int(robot.get("deadband_right_pwm", self.deadband_pwm))
         self.noise_scale = noise_scale
@@ -175,8 +184,22 @@ class DifferentialDriveSim:
     def pwm_to_speed(self, pwm: int, side: str = "L") -> float:
         pwm = int(clamp(pwm, -self.max_pwm, self.max_pwm))
         if side == "R":
-            return apply_deadband(pwm, self.deadband_right_pwm) * self.right_k
-        return apply_deadband(pwm, self.deadband_left_pwm) * self.left_k
+            k = self.right_reverse_k if pwm < 0 else self.right_k
+            return apply_deadband(pwm, self.deadband_right_pwm) * k
+        k = self.left_reverse_k if pwm < 0 else self.left_k
+        return apply_deadband(pwm, self.deadband_left_pwm) * k
+
+    def wheel_rpm(self, linear_mps: float) -> float:
+        """Wheel rotational speed (rpm) for a linear wheel speed."""
+        circumference = math.pi * self.wheel_diameter
+        return (linear_mps / circumference) * 60.0 if circumference > 0 else 0.0
+
+    def front_body_point(self, pose: Pose) -> Point:
+        """Front-body reference point (motor axle + motor_to_front_body_m)."""
+        return (
+            pose.x + self.motor_to_front_body_m * math.cos(pose.theta),
+            pose.y + self.motor_to_front_body_m * math.sin(pose.theta),
+        )
 
     def step(self, pose: Pose, left_pwm: int, right_pwm: int, dt: float) -> Pose:
         v_l = self.pwm_to_speed(left_pwm, "L")

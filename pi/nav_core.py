@@ -45,14 +45,64 @@ def clamp(value: float, lo: float, hi: float) -> float:
 
 def apply_deadband(pwm: float, deadband_pwm: float) -> float:
     """Effective PWM after motor deadband: 0 within ±deadband, else
-    sign * (|pwm| - deadband). Post-rewire 3 m rerun anchor on the real
-    rover 2026-12-30 (raw LiDAR ICP: 3.296 m in 10.99 s at duty 135):
-    ground speed ≈ 0.003999 * (|pwm| - 60) m/s, v(135) ≈ 0.2999 m/s;
-    deadband 60 inherited/unverified at other duties, per-side split not
-    measured."""
+    sign * (|pwm| - deadband).
+
+    Calibration anchor (2026-12-30, duty 135, deadband 60 inherited):
+    LiDAR scan-match of two forward runs (3.30 m / 10.99 s and 2.01 m /
+    7.11 s) gives mean forward v(135) = 0.2937 m/s; two reverse runs
+    (3.47 m / 11.00 s and 2.26 m / 7.11 s) give mean reverse v(135) =
+    0.3162 m/s (reverse/fwd = 1.0764). Forward arcs slightly right
+    (left side ~0.9% faster); reverse arcs left (left side ~6.1% faster
+    while reversing). See side_wheel_model()/wheel_speed_from_pwm() and
+    tour_map.json for the per-side forward/reverse slopes."""
     if abs(pwm) <= deadband_pwm:
         return 0
     return pwm - deadband_pwm if pwm > 0 else pwm + deadband_pwm
+
+
+def _side_name(side: str) -> str:
+    return "right" if str(side).upper().startswith("R") else "left"
+
+
+def side_wheel_model(robot: dict, side: str, reverse: bool = False) -> tuple[float, int]:
+    """Return (k m/s per effective duty, deadband pwm) for a wheel side.
+
+    Forward uses ``{left,right}_k_mps_per_duty``. Reverse prefers the
+    measured ``{left,right}_reverse_k_mps_per_duty``; if absent it falls
+    back to forward k times ``reverse_speed_factor`` (default 1.0, so old
+    configs stay valid). Missing k falls back to max_linear/max_pwm.
+    """
+    name = _side_name(side)
+    max_pwm = max(float(robot.get("max_wheel_speed", 255)), 1.0)
+    default_k = float(robot.get("max_linear_speed_mps", 0.6)) / max_pwm
+    k = float(robot.get(f"{name}_k_mps_per_duty", default_k))
+    if reverse:
+        rev_key = f"{name}_reverse_k_mps_per_duty"
+        if robot.get(rev_key) is not None:
+            k = float(robot[rev_key])
+        else:
+            k *= float(robot.get("reverse_speed_factor", 1.0))
+    db = robot.get(f"deadband_{name}_pwm", robot.get("deadband_pwm", 0))
+    return k, int(db)
+
+
+def wheel_speed_from_pwm(pwm: float, side: str, robot: dict) -> float:
+    """Signed ground speed (m/s) for a signed PWM command on one side."""
+    k, db = side_wheel_model(robot, side, reverse=pwm < 0)
+    return apply_deadband(pwm, db) * k
+
+
+def front_body_point(pose: "Pose", robot: dict) -> Point:
+    """Point on the rover's front body reference, ahead of the motor axle.
+
+    Pose origin is the motor/differential axle centre; the measured
+    motor-to-front-body overhang is robot.motor_to_front_body_m (0.040 m).
+    """
+    offset = float(robot.get("motor_to_front_body_m", 0.04))
+    return (
+        pose.x + offset * math.cos(pose.theta),
+        pose.y + offset * math.sin(pose.theta),
+    )
 
 
 def normalize_angle(angle: float) -> float:
@@ -548,7 +598,8 @@ class PurePursuit:
     def __init__(
         self,
         wheel_base_m: float = 0.42,
-        wheel_diameter_m: float = 0.125,
+        wheel_diameter_m: float = 0.072,
+        motor_to_front_body_m: float = 0.04,
         max_pwm: int = 255,
         max_linear_speed_mps: float = 0.6,
         cruise_speed_mps: float = 0.35,
@@ -561,11 +612,15 @@ class PurePursuit:
         deadband_pwm: int = 0,
         left_k_mps_per_duty: float | None = None,
         right_k_mps_per_duty: float | None = None,
+        left_reverse_k_mps_per_duty: float | None = None,
+        right_reverse_k_mps_per_duty: float | None = None,
+        reverse_speed_factor: float = 1.0,
         deadband_left_pwm: int | None = None,
         deadband_right_pwm: int | None = None,
     ):
         self.wheel_base_m = wheel_base_m
         self.wheel_diameter_m = wheel_diameter_m
+        self.motor_to_front_body_m = motor_to_front_body_m
         self.max_pwm = max_pwm
         self.max_linear_speed_mps = max_linear_speed_mps
         self.cruise_speed_mps = cruise_speed_mps
@@ -576,16 +631,26 @@ class PurePursuit:
         self.obstacle_stop_distance_m = obstacle_stop_distance_m
         self.obstacle_slow_distance_m = obstacle_slow_distance_m
         self.deadband_pwm = deadband_pwm
-        # Per-side ground-speed model, refit after the wheel-sync audit:
-        # earlier per-side fits (2026-12-30) were contaminated by one left
-        # wheel running backwards (2 BTS7960 channels drive side pairs in
-        # parallel, so no per-wheel software correction exists) and are
-        # discarded; tour_map.json now carries a symmetric interim model
-        # until post-rewire tape runs refit each side. None falls back to
-        # the symmetric max_linear/deadband_pwm model.
+        # Per-side, per-direction ground-speed model (LiDAR scan-match
+        # 2026-12-30): v = k * (pwm - deadband) for pwm>0 and
+        # v = k_reverse * (pwm + deadband) for pwm<0. The right side is
+        # slightly weaker forward (~0.9%) and noticeably weaker reverse
+        # (~6.1%), and reverse is ~7.6% faster overall. Explicit reverse
+        # slopes win; otherwise forward k * reverse_speed_factor is used.
         _k = (max_linear_speed_mps / max_pwm) if max_pwm else 0.0
         self.left_k_mps_per_duty = _k if left_k_mps_per_duty is None else left_k_mps_per_duty
         self.right_k_mps_per_duty = _k if right_k_mps_per_duty is None else right_k_mps_per_duty
+        self.reverse_speed_factor = reverse_speed_factor
+        self.left_reverse_k_mps_per_duty = (
+            self.left_k_mps_per_duty * reverse_speed_factor
+            if left_reverse_k_mps_per_duty is None
+            else left_reverse_k_mps_per_duty
+        )
+        self.right_reverse_k_mps_per_duty = (
+            self.right_k_mps_per_duty * reverse_speed_factor
+            if right_reverse_k_mps_per_duty is None
+            else right_reverse_k_mps_per_duty
+        )
         self.deadband_left_pwm = deadband_pwm if deadband_left_pwm is None else deadband_left_pwm
         self.deadband_right_pwm = deadband_pwm if deadband_right_pwm is None else deadband_right_pwm
 
@@ -594,15 +659,21 @@ class PurePursuit:
         circumference = math.pi * self.wheel_diameter_m
         return (linear_mps / circumference) * 60.0 if circumference > 0 else 0.0
 
+    def _side_model(self, side: str, linear_mps: float) -> tuple[float, int]:
+        right = side == "R"
+        if linear_mps < 0:
+            k = self.right_reverse_k_mps_per_duty if right else self.left_reverse_k_mps_per_duty
+        else:
+            k = self.right_k_mps_per_duty if right else self.left_k_mps_per_duty
+        db = self.deadband_right_pwm if right else self.deadband_left_pwm
+        return k, db
+
     def _speed_to_pwm(self, linear_mps: float, side: str = "L") -> int:
         # Inverse of the per-side deadband ground-speed model used by
         # the simulator/dead-reckoning: pwm = deadband_side + |v|/k_side.
         if linear_mps == 0:
             return 0
-        if side == "R":
-            k, db = self.right_k_mps_per_duty, self.deadband_right_pwm
-        else:
-            k, db = self.left_k_mps_per_duty, self.deadband_left_pwm
+        k, db = self._side_model(side, linear_mps)
         if k <= 0:
             return 0
         scaled = db + abs(linear_mps) / k
@@ -611,6 +682,52 @@ class PurePursuit:
         duty = max(int(round(scaled)), int(db) + 1)
         duty = int(clamp(duty, 0, self.max_pwm))
         return duty if linear_mps > 0 else -duty
+
+    def _model_speed(self, pwm: int, side: str) -> float:
+        k, db = self._side_model(side, pwm)
+        return apply_deadband(pwm, db) * k
+
+    def _speed_pair_to_pwm(self, v_left: float, v_right: float) -> tuple[int, int]:
+        """Convert desired wheel speeds to an integer PWM pair.
+
+        Independent rounding of the two sides causes PWM-quantisation
+        veer when the sides are compensated for a small (<1 step)
+        asymmetry, especially at low duty. Enumerate nearby integer
+        duties per side and pick the pair that best preserves the
+        requested differential (straightness) while tracking speed.
+        """
+        choices: list[list[int]] = []
+        for side, v in (("L", v_left), ("R", v_right)):
+            if v == 0:
+                choices.append([0])
+                continue
+            k, db = self._side_model(side, v)
+            if k <= 0:
+                choices.append([0])
+                continue
+            mag = max(db + abs(v) / k, db + 0.5)
+            lo = max(int(math.floor(mag)) - 1, int(db) + 1)
+            hi = min(int(math.ceil(mag)) + 1, self.max_pwm)
+            if hi < lo:
+                lo = hi = int(clamp(lo, 0, self.max_pwm))
+            duties = [p if v > 0 else -p for p in range(lo, hi + 1)]
+            choices.append(duties)
+        desired_diff = (v_right - v_left) / 2.0
+        best: tuple[float, int, int] | None = None
+        for left_pwm in choices[0]:
+            for right_pwm in choices[1]:
+                sl = self._model_speed(left_pwm, "L")
+                sr = self._model_speed(right_pwm, "R")
+                common_err = ((sl - v_left) + (sr - v_right)) / 2.0
+                diff_err = ((sr - sl) / 2.0) - desired_diff
+                # Curvature/differential error is weighted heavily:
+                # a straight target must stay straight; speed error is
+                # secondary within the integer-PWM quantisation floor.
+                cost = common_err * common_err + 9.0 * diff_err * diff_err
+                if best is None or cost < best[0]:
+                    best = (cost, left_pwm, right_pwm)
+        assert best is not None
+        return best[1], best[2]
 
     def _find_lookahead_point(self, pose: Pose, path: Sequence[Point]) -> Optional[Point]:
         if not path:
@@ -706,8 +823,7 @@ class PurePursuit:
             v_left *= scale
             v_right *= scale
 
-        left_pwm = self._speed_to_pwm(v_left, "L")
-        right_pwm = self._speed_to_pwm(v_right, "R")
+        left_pwm, right_pwm = self._speed_pair_to_pwm(v_left, v_right)
 
         # Ensure minimum movement when not arrived/blocked (avoid deadband stall).
         min_pwm = 45
@@ -745,7 +861,8 @@ class Navigator:
 
         self.controller = PurePursuit(
             wheel_base_m=float(robot.get("wheel_base_m", 0.42)),
-            wheel_diameter_m=float(robot.get("wheel_diameter_m", 0.125)),
+            wheel_diameter_m=float(robot.get("wheel_diameter_m", 0.072)),
+            motor_to_front_body_m=float(robot.get("motor_to_front_body_m", 0.04)),
             max_pwm=int(robot.get("max_wheel_speed", 255)),
             max_linear_speed_mps=float(robot.get("max_linear_speed_mps", 0.6)),
             cruise_speed_mps=float(robot.get("cruise_speed_mps", 0.35)),
@@ -758,6 +875,9 @@ class Navigator:
             deadband_pwm=int(robot.get("deadband_pwm", 0)),
             left_k_mps_per_duty=robot.get("left_k_mps_per_duty"),
             right_k_mps_per_duty=robot.get("right_k_mps_per_duty"),
+            left_reverse_k_mps_per_duty=robot.get("left_reverse_k_mps_per_duty"),
+            right_reverse_k_mps_per_duty=robot.get("right_reverse_k_mps_per_duty"),
+            reverse_speed_factor=float(robot.get("reverse_speed_factor", 1.0)),
             deadband_left_pwm=robot.get("deadband_left_pwm"),
             deadband_right_pwm=robot.get("deadband_right_pwm"),
         )

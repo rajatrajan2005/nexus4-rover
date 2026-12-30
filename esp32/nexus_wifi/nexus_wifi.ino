@@ -135,8 +135,11 @@ const float MOTOR_DEADBAND = 0.06f;
 // ===========================================================================
 const float LEFT_TPR      = 1320.0f;
 const float RIGHT_TPR     = 1320.0f;
-const float WHEEL_DIA_M   = 0.125f;
-const float TRACK_M       = 0.420f;
+// User-measured chassis geometry (2026-12-30): 72 mm wheels and 40 mm from
+// the motor axle to the front body (pose origin is the axle centre).
+const float WHEEL_DIA_M   = 0.072f;
+const float MOTOR_TO_FRONT_BODY_M = 0.040f;
+const float TRACK_M       = 0.420f;    // inherited; verify against chassis
 const float MAX_WHEEL_TPS = 4000.0f;   // ticks/s at full-scale command
 
 // ===========================================================================

@@ -1,6 +1,6 @@
 import json, math, statistics, sys, time
 sys.path.insert(0, "/home/nexuspi/nexus4/pi")
-from nav_core import OccupancyGrid, Pose, apply_deadband
+from nav_core import OccupancyGrid, Pose, wheel_speed_from_pwm
 from lidar_c1 import RPLidarC1
 from tour_gui import load_config
 from wifi_link import WifiRover, probe_health
@@ -12,10 +12,6 @@ grid = OccupancyGrid(gset["width_m"], gset["height_m"], gset["resolution_m"])
 pose = Pose(8.0, 6.0, 0.0)  # proxy-map frame: grid centre (corner start clipped scans)
 traj = [[pose.x, pose.y, pose.theta]]
 rset = cfg["robot"]
-SCALE = rset["max_linear_speed_mps"] / max(rset["max_wheel_speed"], 1)
-KL = float(rset.get("left_k_mps_per_duty", SCALE)); KR = float(rset.get("right_k_mps_per_duty", SCALE))
-DBL = int(rset.get("deadband_left_pwm", rset.get("deadband_pwm", 0)))
-DBR = int(rset.get("deadband_right_pwm", rset.get("deadband_pwm", 0)))
 
 def log(*a):
     print(*a, flush=True)
@@ -28,7 +24,8 @@ def save():
         json.dump(data, f)
 
 def integrate(p, l, r, dt):
-    vl, vr = apply_deadband(l, DBL) * KL, apply_deadband(r, DBR) * KR
+    vl = wheel_speed_from_pwm(l, "L", rset)
+    vr = wheel_speed_from_pwm(r, "R", rset)
     v = 0.5 * (vl + vr)
     omega = (vr - vl) / max(rset["wheel_base_m"], 0.01)
     p.x = min(max(p.x + v * math.cos(p.theta) * dt, 0.0), gset["width_m"])

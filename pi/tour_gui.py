@@ -34,7 +34,7 @@ from typing import Any
 
 import nav_core
 from lidar_c1 import RPLidarC1, find_lidar_port, open_lidar
-from nav_core import LidarScan, OccupancyGrid, Pose, PurePursuit, apply_deadband, astar, match_pose
+from nav_core import LidarScan, OccupancyGrid, Pose, PurePursuit, apply_deadband, astar, match_pose, wheel_speed_from_pwm
 from wifi_link import DEFAULT_ESP_IP, WifiRover
 
 HERE = Path(__file__).resolve().parent
@@ -159,6 +159,7 @@ def make_controller(cfg: dict[str, Any]) -> PurePursuit:
     return PurePursuit(
         wheel_base_m=r["wheel_base_m"],
         wheel_diameter_m=r["wheel_diameter_m"],
+        motor_to_front_body_m=float(r.get("motor_to_front_body_m", 0.04)),
         max_pwm=r["max_wheel_speed"],
         max_linear_speed_mps=r["max_linear_speed_mps"],
         cruise_speed_mps=r["cruise_speed_mps"],
@@ -171,6 +172,9 @@ def make_controller(cfg: dict[str, Any]) -> PurePursuit:
         deadband_pwm=int(r.get("deadband_pwm", 0)),
         left_k_mps_per_duty=r.get("left_k_mps_per_duty"),
         right_k_mps_per_duty=r.get("right_k_mps_per_duty"),
+        left_reverse_k_mps_per_duty=r.get("left_reverse_k_mps_per_duty"),
+        right_reverse_k_mps_per_duty=r.get("right_reverse_k_mps_per_duty"),
+        reverse_speed_factor=float(r.get("reverse_speed_factor", 1.0)),
         deadband_left_pwm=r.get("deadband_left_pwm"),
         deadband_right_pwm=r.get("deadband_right_pwm"),
     )
@@ -234,11 +238,8 @@ class SimHardware:
         r = self.cfg["robot"]
         if dt is None:
             dt = 1.0 / self.cfg["navigation"]["control_hz"]
-        _s = r["max_linear_speed_mps"] / max(r["max_wheel_speed"], 1)
-        kL = float(r.get("left_k_mps_per_duty", _s)); kR = float(r.get("right_k_mps_per_duty", _s))
-        dbL = int(r.get("deadband_left_pwm", r.get("deadband_pwm", 0)))
-        dbR = int(r.get("deadband_right_pwm", r.get("deadband_pwm", 0)))
-        vl, vr = apply_deadband(left, dbL) * kL, apply_deadband(right, dbR) * kR
+        vl = wheel_speed_from_pwm(left, "L", r)
+        vr = wheel_speed_from_pwm(right, "R", r)
         v = 0.5 * (vl + vr)
         omega = (vr - vl) / max(r["wheel_base_m"], 0.01)
         self.pose.x += v * math.cos(self.pose.theta) * dt
@@ -377,11 +378,8 @@ class TourNavigator:
 
     def _update_pose(self, left: int, right: int, dt: float) -> None:
         r = self.cfg["robot"]
-        _s = r["max_linear_speed_mps"] / max(r["max_wheel_speed"], 1)
-        kL = float(r.get("left_k_mps_per_duty", _s)); kR = float(r.get("right_k_mps_per_duty", _s))
-        dbL = int(r.get("deadband_left_pwm", r.get("deadband_pwm", 0)))
-        dbR = int(r.get("deadband_right_pwm", r.get("deadband_pwm", 0)))
-        vl, vr = apply_deadband(left, dbL) * kL, apply_deadband(right, dbR) * kR
+        vl = wheel_speed_from_pwm(left, "L", r)
+        vr = wheel_speed_from_pwm(right, "R", r)
         v = 0.5 * (vl + vr)
         omega = (vr - vl) / max(r["wheel_base_m"], 0.01)
         self.pose.x += v * math.cos(self.pose.theta) * dt

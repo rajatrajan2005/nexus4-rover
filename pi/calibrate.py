@@ -20,7 +20,7 @@ import math
 import sys
 import time
 
-from nav_core import Pose, apply_deadband
+from nav_core import Pose, wheel_speed_from_pwm
 from tour_gui import load_config
 from wifi_link import DEFAULT_ESP_IP, WifiRover
 
@@ -40,12 +40,11 @@ def drive_key(rover: WifiRover, key: str, speed: int) -> tuple[int, int]:
 
 
 def update_pose(pose: Pose, left: int, right: int, dt: float, cfg: dict) -> None:
+    # Pose origin = motor/differential axle centre; forward body reference
+    # is motor_to_front_body_m (0.040 m) ahead (see nav_core.front_body_point).
     r = cfg["robot"]
-    _s = r["max_linear_speed_mps"] / max(r["max_wheel_speed"], 1)
-    kL = float(r.get("left_k_mps_per_duty", _s)); kR = float(r.get("right_k_mps_per_duty", _s))
-    dbL = int(r.get("deadband_left_pwm", r.get("deadband_pwm", 0)))
-    dbR = int(r.get("deadband_right_pwm", r.get("deadband_pwm", 0)))
-    vl, vr = apply_deadband(left, dbL) * kL, apply_deadband(right, dbR) * kR
+    vl = wheel_speed_from_pwm(left, "L", r)
+    vr = wheel_speed_from_pwm(right, "R", r)
     v, omega = 0.5 * (vl + vr), (vr - vl) / max(r["wheel_base_m"], 0.01)
     pose.x += v * math.cos(pose.theta) * dt
     pose.y += v * math.sin(pose.theta) * dt

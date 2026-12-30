@@ -30,7 +30,7 @@ from pathlib import Path
 from unittest import mock
 
 import wifi_link
-from nav_core import LidarScan, Pose
+from nav_core import LidarScan, Pose, PurePursuit
 from tour_gui import SimHardware, TourNavigator, load_config, make_controller
 from wifi_link import WifiRover
 
@@ -337,22 +337,71 @@ class StraightDriveInvariantTests(unittest.TestCase):
                              f"straight command {value} became {sent[-1]}")
 
     def test_symmetric_pure_pursuit_straight_target_is_equal(self):
-        pp = make_controller(load_config())
+        # Explicitly symmetric fallback model still produces equal PWMs.
+        pp = PurePursuit(
+            wheel_base_m=0.42, wheel_diameter_m=0.072,
+            max_linear_speed_mps=0.12, cruise_speed_mps=0.10,
+            slow_speed_mps=0.06, lookahead_m=0.6, goal_tolerance_m=0.35,
+            heading_slowdown_rad=0.8, obstacle_stop_distance_m=0.45,
+            obstacle_slow_distance_m=0.9, deadband_pwm=60,
+            left_k_mps_per_duty=0.003999, right_k_mps_per_duty=0.003999,
+            deadband_left_pwm=60, deadband_right_pwm=60,
+        )
         for dist in (0.5, 1.0, 2.0, 5.0):
             left, right, status = pp.compute(Pose(0.0, 0.0, 0.0), [(dist, 0.0)], None)
             self.assertEqual(status, "tracking")
             self.assertEqual(left, right, f"straight target {dist}m -> {(left, right)}")
 
+    def test_deployed_pure_pursuit_straight_target_balances_ground_speed(self):
+        # Deployed per-side calibration: a straight target may use unequal
+        # integer PWMs, but the calibrated ground speeds must match within
+        # the integer-PWM quantisation floor (<1%).
+        from nav_core import wheel_speed_from_pwm
+
+        cfg = load_config()
+        r = cfg["robot"]
+        pp = make_controller(cfg)
+        for dist in (0.5, 1.0, 2.0, 5.0):
+            left, right, status = pp.compute(Pose(0.0, 0.0, 0.0), [(dist, 0.0)], None)
+            self.assertEqual(status, "tracking")
+            vl = wheel_speed_from_pwm(left, "L", r)
+            vr = wheel_speed_from_pwm(right, "R", r)
+            self.assertLess(
+                abs(vr - vl) / max(abs((vr + vl) / 2.0), 1e-9), 0.01,
+                f"straight target {dist}m -> pwms {(left, right)} speeds {(vl, vr)}",
+            )
+
     def test_equal_wheel_sim_and_calibration_pose_go_straight(self):
+        # A symmetric fallback config still drives perfectly straight for
+        # equal wheel commands; the deployed asymmetric config follows its
+        # per-side model consistently across all dead-reckoning consumers.
+        from nav_core import wheel_speed_from_pwm
         from tour_gui import SimHardware
 
         cfg = load_config()
+        r = cfg["robot"]
         hw = SimHardware(cfg)
         hw.pose = Pose(1.2, 1.2, 0.0)
         for _ in range(20):
             hw.set_motors(135, 135, dt=0.05)
-        self.assertAlmostEqual(hw.pose.y, 1.2, places=9)
-        self.assertAlmostEqual(hw.pose.theta, 0.0, places=9)
+        vl = wheel_speed_from_pwm(135, "L", r)
+        vr = wheel_speed_from_pwm(135, "R", r)
+        self.assertNotAlmostEqual(vl, vr, places=6)
+        self.assertLess(hw.pose.y, 1.2)  # weak right side -> slight right arc
+        self.assertLess(hw.pose.theta, 0.0)
+
+        sym = copy.deepcopy(cfg)
+        sym["robot"].update(
+            left_k_mps_per_duty=0.003999, right_k_mps_per_duty=0.003999,
+            left_reverse_k_mps_per_duty=0.003999,
+            right_reverse_k_mps_per_duty=0.003999,
+        )
+        hw2 = SimHardware(sym)
+        hw2.pose = Pose(1.2, 1.2, 0.0)
+        for _ in range(20):
+            hw2.set_motors(135, 135, dt=0.05)
+        self.assertAlmostEqual(hw2.pose.y, 1.2, places=9)
+        self.assertAlmostEqual(hw2.pose.theta, 0.0, places=9)
 
     def test_keepalive_repeats_a_straight_command_straight(self):
         srv, port = _start_fake_esp()

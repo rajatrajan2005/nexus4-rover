@@ -36,6 +36,7 @@ import nav_core
 from lidar_c1 import RPLidarC1, find_lidar_port, open_lidar
 from nav_core import LidarScan, OccupancyGrid, Pose, PurePursuit, apply_deadband, astar, match_pose, wheel_speed_from_pwm
 from wifi_link import DEFAULT_ESP_IP, WifiRover
+from ride_recorder import NullRideRecorder, RideRecorder, default_rides_dir
 
 HERE = Path(__file__).resolve().parent
 MAP_FILE = HERE / "tour_map.json"
@@ -266,10 +267,11 @@ class SimHardware:
 
 
 class TourNavigator:
-    def __init__(self, cfg: dict[str, Any], rover: Any, lidar: Any):
+    def __init__(self, cfg: dict[str, Any], rover: Any, lidar: Any, recorder: Any = None):
         self.cfg = cfg
         self.rover = rover
         self.lidar = lidar
+        self.recorder = self._resolve_recorder(recorder)
         self.base_grid = build_grid(cfg)
         self.match_grid = build_match_grid(cfg)
         self.grid = self._fresh_grid()
@@ -297,6 +299,36 @@ class TourNavigator:
             "loc_correction": None,
         }
         self._thread: threading.Thread | None = None
+
+    def _resolve_recorder(self, recorder: Any) -> Any:
+        """Use an injected recorder, else auto-record real Wi-Fi runs.
+
+        SimHardware/no-host test doubles get a no-op recorder so unit tests
+        never write into the user's home directory. Real hardware records
+        every run to logging.rides_dir (default ~/nexus4/rides).
+        """
+        if recorder is not None:
+            return recorder
+        log_cfg = self.cfg.get("logging", {}) if isinstance(self.cfg, dict) else {}
+        if not isinstance(log_cfg, dict):
+            log_cfg = {}
+        if log_cfg.get("enabled", True) is False:
+            return NullRideRecorder()
+        if isinstance(self.rover, SimHardware) or not hasattr(self.rover, "host"):
+            return NullRideRecorder()
+        rides_dir = log_cfg.get("rides_dir") or os.environ.get("NEXUS4_RIDES_DIR") or str(default_rides_dir())
+        try:
+            return RideRecorder(
+                rides_dir,
+                config=self.cfg,
+                queue_max=int(log_cfg.get("queue_max", 512)),
+                batch_size=int(log_cfg.get("batch_size", 32)),
+                flush_interval_s=float(log_cfg.get("flush_interval_s", 0.25)),
+                max_file_bytes=int(log_cfg.get("max_file_bytes", 5 * 1024 * 1024)),
+                max_points=int(log_cfg.get("max_points", 120)),
+            )
+        except Exception:
+            return NullRideRecorder()
 
     def _fresh_grid(self) -> OccupancyGrid:
         """Copy of static map; dynamic LiDAR hits are added per control tick."""
@@ -435,6 +467,10 @@ class TourNavigator:
             self.status["loc_score"] = info["score_after"]
             self.status["loc_correction"] = (info["dx"], info["dy"], info["dtheta"])
             self.status["pose"] = (self.pose.x, self.pose.y, self.pose.theta)
+        try:
+            self.recorder.log_scan_match(info, self.pose)
+        except Exception:
+            pass
         print(
             f"SCANMATCH dx={info['dx']:+.2f} dy={info['dy']:+.2f} "
             f"dth={info['dtheta']:+.2f} "
@@ -486,8 +522,24 @@ class TourNavigator:
         start_t = time.monotonic()
         prev_tick = start_t
         timeout_s = 300.0  # calibrated cruise 0.10 m/s: 15 m routes need ~170 s
+        rec = self.recorder
+        log_cfg = self.cfg.get("logging", {}) if isinstance(self.cfg, dict) else {}
+        scan_log_period = float(log_cfg.get("scan_period_s", 0.5)) if isinstance(log_cfg, dict) else 0.5
+        last_scan_log_t = -1e9
+        run_started = False
 
         try:
+            try:
+                rec.start_run(
+                    config=self.cfg,
+                    source="tour_navigator",
+                    name=f"{dest_key}:{dest.get('name', '')}",
+                    meta={"dest_key": dest_key, "goal": [goal[0], goal[1]],
+                          "wheel_sync_verified": bool(self.cfg.get("robot", {}).get("wheel_sync_verified", False))},
+                )
+                run_started = True
+            except Exception:
+                pass
             if not isinstance(self.rover, SimHardware) and not _wheel_sync_verified(self.cfg):
                 self._finish(
                     "error",
@@ -495,6 +547,11 @@ class TourNavigator:
                     gen,
                 )
                 return
+            try:
+                if hasattr(self.rover, "health"):
+                    rec.log_health(self.rover.health(), phase="start")
+            except Exception:
+                pass
             if hasattr(self.rover, "clear_estop"):
                 with self._cmd_lock:
                     if not self._is_current_run(gen):
@@ -511,6 +568,12 @@ class TourNavigator:
                     return
 
                 scan = self.lidar.latest_scan()
+                if t0 - last_scan_log_t >= scan_log_period:
+                    last_scan_log_t = t0
+                    try:
+                        rec.log_scan(scan, pose=self.pose, kind="tick")
+                    except Exception:
+                        pass
                 self._maybe_scan_match(scan, gen=gen)
                 if not self._is_current_run(gen):
                     return
@@ -577,6 +640,10 @@ class TourNavigator:
                         else:
                             self.rover.set_motors(left, right)
                             self._update_pose(left, right, dt)
+                        try:
+                            rec.log_command(left, right, pose=self.pose, dt=dt)
+                        except Exception:
+                            pass
                         self._status_if_current(
                             gen,
                             state="DRIVING",
@@ -605,6 +672,14 @@ class TourNavigator:
                         self.rover.stop()
                     except Exception:
                         pass
+            if run_started:
+                try:
+                    rec.log_command(0, 0, pose=self.pose, reason="run_finish")
+                    rec.finish_run("finished", state=self.status.get("state"),
+                                   detail=self.status.get("detail"),
+                                   pose=(self.pose.x, self.pose.y, self.pose.theta))
+                except Exception:
+                    pass
 
     def _finish(self, state: str, detail: str, gen: int | None = None) -> None:
         with self._cmd_lock:

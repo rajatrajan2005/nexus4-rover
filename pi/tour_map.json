@@ -5,10 +5,10 @@
     "motor_to_front_body_m": 0.04,
     "max_wheel_speed": 255,
     "max_linear_speed_mps": 0.12,
-    "left_k_mps_per_duty": 0.003934,
-    "right_k_mps_per_duty": 0.003899,
-    "left_reverse_k_mps_per_duty": 0.004254,
-    "right_reverse_k_mps_per_duty": 0.003924,
+    "left_k_mps_per_duty": 0.003873,
+    "right_k_mps_per_duty": 0.003838,
+    "left_reverse_k_mps_per_duty": 0.004260,
+    "right_reverse_k_mps_per_duty": 0.003977,
     "deadband_left_pwm": 60,
     "deadband_right_pwm": 60,
     "wheel_sync_verified": false,
@@ -67,5 +67,17 @@
     { "name": "pillar", "x1": 9.8, "y1": 9.0, "x2": 10.4, "y2": 9.6 },
     { "name": "library_counter", "x1": 0.2, "y1": 8.0, "x2": 1.6, "y2": 8.5 }
   ],
-  "calibration_note": "Geometry (user-measured 2026-12-30): wheel_diameter_m=0.072 (72 mm), motor_to_front_body_m=0.040 (front body 40 mm ahead of motor axle; pose origin is the axle centre). wheel_base_m=0.42 is the track/rotation-centre spacing inherited from earlier config and is NOT re-measured here; per-side speed splits scale linearly with it if it changes. Speed model (LiDAR scan-match, deadband 60, 2026-12-30): forward runs 3.30 m/10.99 s, 2.01 m/7.11 s and 5 m/16.01 s confirm slight right arc -> left side ~0.9% faster: kL=0.003934, kR=0.003899 (left-faster ratio 1.00898, weighted v(135)~0.294-0.296 m/s). Reverse runs 3.47 m/11.00 s, 2.26 m/7.11 s and 5 m/16.18 s: latest 5 m dither run measured ~17.7 deg left yaw / ~0.88 m right offset while reversing, implying left/right reverse ratio ~1.084 once the ESP /drive parity quantization (137/142 -> 138/142) is accounted for; weighted reverse v(135)=0.3067 m/s -> kLr=0.004254, kRr=0.003924 (ratio 1.084). The earlier 6.1% reverse estimate is superseded; right-side steady weakness plus intermittent drag remains a hardware caveat. IMPORTANT: ESP /drive?t=&r= encodes only same-parity left/right duties exactly; odd-difference dither pairs such as (144,145) collapse/corrupt. Use choose_straight_pairs() (same-parity pairs) and verify encode_drive_pair(); external straight-drive harnesses must use left/right_reverse_k_mps_per_duty for reverse durations and compensated representable duties for straight travel. Map destinations/obstacles are placeholders: before deploying on the real rover (1) measure the actual building/area and set grid.width_m/height_m; (2) drive to each real destination and replace destinations[*].x/y from a tape/localization origin; (3) measure fixed obstacle/wall rectangles in the same frame and update known_obstacles; (4) verify wheel_base_m; (5) tune lookahead/obstacle_stop/inflation; (6) re-run simulator.py after edits to confirm paths still PASS."
+  "calibration_version": 3,
+  "calibration_updated_utc": "2026-12-30T00:00:00Z",
+  "logging": {
+    "enabled": true,
+    "rides_dir": "~/nexus4/rides",
+    "scan_period_s": 0.5,
+    "max_points": 120,
+    "queue_max": 512,
+    "batch_size": 32,
+    "flush_interval_s": 0.25,
+    "max_file_bytes": 5242880
+  },
+  "calibration_note": "Geometry (user-measured 2026-12-30): wheel_diameter_m=0.072 (72 mm), motor_to_front_body_m=0.040 (front body 40 mm ahead of motor axle; pose origin is the axle centre). wheel_base_m=0.42 is the track/rotation-centre spacing inherited from earlier config and is NOT re-measured here; per-side speed splits scale linearly with it if it changes. RECALIBRATED 2026-12-30 from all six credible LiDAR-scanned straight legs (fwd 3m/7ft/5m; rev 3.3m/7ft/5m) with pi/recalibrate.py (ICP scan-match external anchor, equal-weight normalised least squares, deadband 60 fixed/inherited because duty diversity is insufficient to identify it). Actual post-ESP-parity commands used: forward 5m pairs (144,145)->(144,144) + (128,128); reverse 5m (137,142)->(138,142) + (129,133). Per-leg ICP: fwd3m s=3.306m dth=-4.62deg; fwd7ft 2.015m/-2.48deg; fwd5m 4.823m/-5.49deg; rev3.3m 3.491m/+27.08deg; rev7ft 2.261m/+19.39deg; rev5m 4.662m/+17.68deg (left yaw while reversing). Fit: forward kL=0.003873, kR=0.003838 (ratio1.0092, rms_rel 0.019); reverse kL=0.004260, kR=0.003977 (ratio1.0712, rms_rel 0.027). Deadband 60; right-side steady weakness + intermittent drag caveat. IMPORTANT: ESP /drive?t=&r= encodes only same-parity left/right duties exactly; odd-difference dither pairs collapse/corrupt. Use nav_core.choose_straight_pairs() or wifi_link.encode_drive_pair(). Logging: TourNavigator records every real Wi-Fi run to logging.rides_dir as append-only per-run JSONL; pi/recalibrate.py reads recordings/manifests, scan-matches start/end sweeps, clamps/versions/applies with backup/rollback. Polarity leftReverse=true/rightReverse=true and trims 1.0/1.0 are untouched; wheel_sync_verified stays false until the lifted sync test passes. Map destinations/obstacles remain placeholders: measure the real building/grid and replace destinations/known_obstacles before autonomous deployment; re-run simulator.py after edits."
 }

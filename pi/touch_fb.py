@@ -1561,7 +1561,7 @@ class TouchMenu:
 
         # Header
         x1, y1, x2, y2 = self.header
-        titles = {"main": "NEXUS-4  WHERE TO?", "network": "WIFI NETWORKS",
+        titles = {"main": "NEXUS-4", "network": "WIFI NETWORKS",
                   "debug": "DEBUG CONSOLE"}
         title = titles.get(self.screen, "NEXUS-4")
         ts = self.header_scale

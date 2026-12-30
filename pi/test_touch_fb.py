@@ -1240,6 +1240,63 @@ class LidarPortTests(unittest.TestCase):
             self.assertIsNone(find_lidar_port())
 
 
+class DriveSafetyGateTests(MenuTestCase):
+    def _gated_online(self):
+        started = threading.Event()
+        gate = threading.Event()
+
+        def online(_rover):
+            started.set()
+            gate.wait(3.0)
+            return True
+
+        return online, started, gate
+
+    def test_estop_cancels_pending_go_probe(self):
+        menu, nav, _fb = self.make_menu()
+        online, started, gate = self._gated_online()
+        menu._rover_online = online
+        menu.activate("go:1")
+        self.assertTrue(started.wait(2.0))
+        tap_btn(menu, "estop")
+        gate.set()
+        self.assertTrue(wait_until(lambda: not menu._go_pending))
+        time.sleep(0.1)
+        snap = nav.snapshot()
+        self.assertEqual(snap["state"], "IDLE", snap)
+        self.assertIn("EMERGENCY STOP", snap["detail"])
+        self.assertTrue(nav._thread is None or not nav._thread.is_alive(),
+                        "pending go started driving after E-STOP")
+
+    def test_wifi_switch_cancels_pending_go_probe(self):
+        self.patch_wifi(disconnect_esp=lambda: (True, "ESP disconnected"),
+                        scan_networks=lambda: [])
+        menu, nav, _fb = self.make_menu()
+        online, started, gate = self._gated_online()
+        menu._rover_online = online
+        menu.activate("go:1")
+        self.assertTrue(started.wait(2.0))
+        menu.activate("wifi")
+        gate.set()
+        self.assertTrue(wait_until(lambda: not menu._go_pending))
+        self.assertTrue(wait_until(lambda: not menu._net_busy))
+        time.sleep(0.1)
+        self.assertNotEqual(nav.snapshot()["state"], "DRIVING")
+        self.assertTrue(nav._thread is None or not nav._thread.is_alive(),
+                        "pending go started driving during Wi-Fi switch")
+
+    def test_health_probe_uses_rover_configured_host(self):
+        menu, nav, _fb = self.make_menu()
+
+        class FakeRover:
+            host = "10.22.33.44"
+
+        nav.rover = FakeRover()
+        with mock.patch.object(t, "probe_health", return_value={"ok": True}) as probe:
+            self.assertEqual(menu._probe_health_once(), {"ok": True})
+        probe.assert_called_once_with("10.22.33.44")
+
+
 class PowerButtonTests(MenuTestCase):
     def test_layout_has_power_left_of_wifi(self):
         menu, nav, fb = self.make_menu()

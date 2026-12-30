@@ -411,6 +411,13 @@ class HelperAndLegacyTest(unittest.TestCase):
                 ):
                     self.assertEqual(wifi_manager.current_ssid(), "HomeNet")
 
+    def test_current_ssid_unescapes_colon_in_ssid(self) -> None:
+        output = "*:Cafe\\: Guest"
+        with mock.patch.object(
+            wifi_manager, "_run", return_value=(True, output)
+        ):
+            self.assertEqual(wifi_manager.current_ssid(), "Cafe: Guest")
+
     def test_current_ssid_failure_and_missing(self) -> None:
         with mock.patch.object(
             wifi_manager, "_run", return_value=(False, "nmcli failed")

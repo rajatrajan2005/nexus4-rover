@@ -216,7 +216,16 @@ def find_lidar_port() -> str | None:
     """Best-effort USB serial port discovery (RPLidar C1 uses CP210x / CH340)."""
     from serial.tools import list_ports
 
-    for p in list_ports.comports():
+    ports = list(list_ports.comports())
+    # Prefer the RPLidar's CP2102N adapter specifically: the ESP32's
+    # CP2102 (non-N) matches the same generic heuristics, and comports
+    # order follows USB enumeration, so first-match is a coin flip
+    # whenever the ESP32 is USB-plugged into the Pi (verified 2026-12-30:
+    # service opened the ESP32 and reported LIDAR 0).
+    for p in ports:
+        if "cp2102n" in (p.description or "").lower():
+            return p.device
+    for p in ports:
         vid = f"{p.vid:04x}" if p.vid is not None else "????"
         pid = f"{p.pid:04x}" if p.pid is not None else "????"
         desc = f"{p.description or ''} {p.manufacturer or ''} {vid}:{pid}".lower()

@@ -1211,5 +1211,30 @@ class MinimapTests(MenuTestCase):
         self.assertEqual(self._point_fills(fb2, menu), [])
 
 
+class LidarPortTests(unittest.TestCase):
+    def _fake_port(self, device, description):
+        from types import SimpleNamespace
+        return SimpleNamespace(device=device, description=description,
+                               manufacturer="Silicon Labs", vid=0x10C4, pid=0xEA60)
+
+    def test_prefers_cp2102n_over_esp_cp2102(self):
+        # ESP32 (CP2102, non-N) enumerated first — must still pick the
+        # LiDAR's CP2102N adapter (regression 2026-12-30: service opened
+        # the ESP32 and reported LIDAR 0).
+        from lidar_c1 import find_lidar_port
+        esp = self._fake_port("/dev/ttyUSB1", "CP2102 USB to UART Bridge Controller")
+        lidar = self._fake_port("/dev/ttyUSB0", "CP2102N USB to UART Bridge Controller")
+        with mock.patch("serial.tools.list_ports.comports", return_value=[esp, lidar]):
+            self.assertEqual(find_lidar_port(), "/dev/ttyUSB0")
+
+    def test_fallback_first_cp210x_and_none(self):
+        from lidar_c1 import find_lidar_port
+        esp = self._fake_port("/dev/ttyUSB1", "CP2102 USB to UART Bridge Controller")
+        with mock.patch("serial.tools.list_ports.comports", return_value=[esp]):
+            self.assertEqual(find_lidar_port(), "/dev/ttyUSB1")
+        with mock.patch("serial.tools.list_ports.comports", return_value=[]):
+            self.assertIsNone(find_lidar_port())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

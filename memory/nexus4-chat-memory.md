@@ -223,7 +223,8 @@ All 20F+1E fixed in `pi/touch_fb.py` (now md5
   across 7 cycles on 2026-12-28. STA joins can still take one or more
   retry rounds (~10–60 s); the watcher polls for ~3.5 min.
 - `touch_fb.py` Phases 1–4 are deployed and running on the Pi (see §5).
-  Remaining on-glass checks: physical tap test (journal TAP lines).
+  On-glass tap test DONE 2026-12-29 by user observation (journal is
+  volatile; a reboot before log capture wiped the TAP lines).
 
 ## 7. Next moves (in order)
 
@@ -255,6 +256,13 @@ All 20F+1E fixed in `pi/touch_fb.py` (now md5
    + rerun `install_sudoers.sh` + on-device smoke test (add new network
    via touchscreen, DEBUG allow-list), wheels-down drive + physical tap
    test (user present).
+   Addendum 2026-12-29 ~13:57 IST (parallel resumed session): tap test +
+   wheels-down DONE on hardware (Pi still on old deployed md5 `677f0f89…`
+   at that time; local tree already had the audit code, md5 `d05f7081…`,
+   53+29 GREEN re-verified). Wheels-down via SSH detached runner: 35/255
+   RUN but no visible motion (deadband); 90/255 fwd 1s + turn 0.5s moved
+   visibly (RUN `l=r=0.293`, RSSI −12…−17, clean stop + Wi-Fi restore).
+   Deploy of Tasks 2–4 above still pending — do not confuse the two.
 
 ## 8. Relevant files
 
@@ -273,3 +281,31 @@ All 20F+1E fixed in `pi/touch_fb.py` (now md5
 - Public GitHub repo: `rajatrajan2005/nexus4-rover` (scrubbed baseline
   2026-12-29; firmware `.bin` files intentionally not tracked)
 - `memory/nexus4-chat-memory.md` — this file, the graphify memory source.
+
+## 9. Standing instruction (user, 2026-12-30): record every ride, learn onboard
+
+> "Pi have to record every ride and learn from it onboard."
+
+Acceptance criteria for the (future) implementation:
+- Every autonomous/manual ride is recorded onboard the Pi: timestamped
+  pose estimates, commanded duties, scans (downsampled), health/RSSI,
+  trims + config version, and scan-match corrections when active.
+  Append-only per-ride files (e.g. `~/nexus4/rides/*.jsonl`), size-capped
+  rotation, batched writes — recording must stay a negligible load and
+  must never delay the 20 Hz control loop (queue + writer thread,
+  drop-oldest under backpressure).
+- Learning = bounded onboard system identification, not open-ended ML:
+  periodically refit per-side gain/deadband (and suggest/report trim)
+  from recorded segments anchored by scan-match pose or taped
+  checkpoints; clamp parameter changes, version each update, keep
+  rollback to previous parameters. No self-confirming drift: updates
+  require an external anchor (scan-match against the calibrated map or
+  user-tape measurements), never dead-reckoning alone.
+- Power: recording/learning load is negligible (<1–2% CPU, rare small
+  SD writes) and must not cause voltage sag — provided the Pi supply is
+  a proper 5.1 V/≥3 A source (check `vcgencmd get_throttled` in logs).
+  The Dec-29 ESP32 brownouts were ESP-side supply (weak battery/Mac USB
+  under Wi-Fi TX), not Pi compute load. Log throttled/undervoltage flags
+  per ride so sag events are attributable.
+- Implementation is a separate planned task (logger in TourNavigator +
+  ride-end fitter); do not bolt it onto navigation changes without tests.

@@ -1,5 +1,8 @@
 # NEXUS-4 Autonomous College Tour Guide Rover
 
+> **Engineering status & full calibration log:** [`docs/STATUS_2026-12-30.md`](docs/STATUS_2026-12-30.md)
+> · **Calibration / LiDAR recording / recalibration guide:** [`docs/CALIBRATION.md`](docs/CALIBRATION.md)
+
 > **Current architecture: Wi-Fi, built for Raspberry Pi OS Lite (UART link retired).**
 > The Pi 5 runs a Wi-Fi AP (`NEXUS-4-PI`, `192.168.50.1`), the ESP32 connects
 > as a client at `192.168.50.2` and is driven over HTTP, and an RPLidar C1 on
